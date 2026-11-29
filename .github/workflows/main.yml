@@ -21,10 +21,10 @@ jobs:
           build-number: ${{ github.run_number }}
 
       - name: Upload World APK Archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: World-Android-APK-v3.0
           path: ${{ steps.build.outputs.archive-path }}
+          archive: false
 
   build-windows:
     runs-on: windows-latest
@@ -41,7 +41,7 @@ jobs:
           build-number: ${{ github.run_number }}
 
       - name: Upload World Windows Archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: World-Windows-v3.0
           path: ${{ steps.build.outputs.archive-path }}
+          archive: false

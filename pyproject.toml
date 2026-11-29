@@ -17,17 +17,11 @@ product = "World"
 company = "Tural"
 copyright = "Copyright © 2026 Tural. Все права защищены."
 
-[tool.flet]
-org = "org.tural.lan"
-product = "World"
-company = "Tural"
-copyright = "Copyright © 2026 Tural. Все права защищены."
+[tool.flet.app]
+path = "src"
 
 [tool.flet.android]
 split_per_abi = true
-
-[tool.flet.app]
-path = "src"
 
 [tool.flet.android.permission]
 "android.permission.INTERNET" = true

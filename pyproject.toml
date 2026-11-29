@@ -1,0 +1,28 @@
+[project]
+name = "world"
+version = "3.0.0"
+description = "World — локальный обмен файлами и буфером обмена (LAN Only, RFC1918)"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [
+    { name = "Tural" }
+]
+dependencies = [
+    "flet>=1.0.0",
+]
+
+[tool.flet]
+org = "org.tural"
+product = "World"
+company = "Tural"
+copyright = "Copyright © 2026 Tural. Все права защищены."
+
+[tool.flet.app]
+path = "src"
+
+[tool.flet.android.permission]
+"android.permission.INTERNET" = true
+"android.permission.ACCESS_NETWORK_STATE" = true
+"android.permission.ACCESS_WIFI_STATE" = true
+"android.permission.CHANGE_WIFI_MULTICAST_STATE" = true
+"android.permission.WAKE_LOCK" = true

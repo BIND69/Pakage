@@ -1,4 +1,4 @@
-name: Build World v3.0 (Android APK)
+name: Build World v3.0 (Signed Android APK)
 
 on:
   push:
@@ -14,6 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
       - name: Build Android APK with Flet
         id: build
         uses: flet-dev/flet-build-action@v1
@@ -23,14 +28,40 @@ jobs:
           bundled-python-version: "3.14"
           build-number: ${{ github.run_number }}
 
-      - name: Extract APK and Print SHA-256
+      - name: Extract and Sign APK (CN=Tural)
         run: |
-          unzip -o "${{ steps.build.outputs.archive-path }}" -d release_apk
-          sha256sum release_apk/*.apk
+          unzip -o "${{ steps.build.outputs.archive-path }}" -d raw_apk
+          RAW_APK=$(find raw_apk -name "*.apk" | head -n 1)
+          if [ -z "$RAW_APK" ]; then
+            echo "ERROR: APK файл не найден в архиве!"
+            exit 1
+          fi
 
-      - name: Publish world.apk to GitHub Release
+          keytool -genkeypair -v \
+            -keystore world_release.keystore \
+            -alias world_key \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass world2026 -keypass world2026 \
+            -dname "CN=Tural, OU=Dev, O=Tural, L=Local, C=RU"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" "$HOME/Android/Sdk/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n 1)
+          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" "$HOME/Android/Sdk/build-tools" -name "zipalign" 2>/dev/null | sort -V | tail -n 1)
+
+          mkdir -p release_apk
+          "$ZIPALIGN" -f -p 4 "$RAW_APK" aligned_world.apk
+          "$APKSIGNER" sign \
+            --ks world_release.keystore \
+            --ks-pass pass:world2026 \
+            --key-pass pass:world2026 \
+            --out release_apk/World.apk \
+            aligned_world.apk
+
+          "$APKSIGNER" verify --verbose release_apk/World.apk
+          sha256sum release_apk/World.apk
+
+      - name: Publish Signed World.apk to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v3.0.${{ github.run_number }}
           name: World v3.0 (Build #${{ github.run_number }})
-          files: release_apk/*.apk
+          files: release_apk/World.apk

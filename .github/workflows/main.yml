@@ -1,0 +1,47 @@
+name: Build World v3.0 (Android APK & Windows EXE)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Android APK with Flet
+        id: build
+        uses: flet-dev/flet-build-action@v1
+        with:
+          target: apk
+          runner-python-version: "3.14"
+          bundled-python-version: "3.14"
+          build-number: ${{ github.run_number }}
+
+      - name: Upload World APK Archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: World-Android-APK-v3.0
+          path: ${{ steps.build.outputs.archive-path }}
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Windows App with Flet
+        id: build
+        uses: flet-dev/flet-build-action@v1
+        with:
+          target: windows
+          runner-python-version: "3.14"
+          bundled-python-version: "3.14"
+          build-number: ${{ github.run_number }}
+
+      - name: Upload World Windows Archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: World-Windows-v3.0
+          path: ${{ steps.build.outputs.archive-path }}

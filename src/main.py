@@ -384,6 +384,7 @@ async def main(page: ft.Page):
 
     # ── КАРТОЧКА ПЕРЕДАЧИ ФАЙЛОВ ─────────────────────────────────────────────
 
+    download_dir_text = ft.Text(f"Папка входящих: {node.download_dir}", size=11, color=TEXT_MUTED)
     progress_bar = ft.ProgressBar(value=0, color=ACCENT_BLUE, bgcolor=BG_ELEVATED, height=8, border_radius=4)
     progress_label = ft.Text(
         "Готов к передаче по локальной сети (TCP 45455)",
@@ -435,11 +436,43 @@ async def main(page: ft.Page):
         page.update()
 
     async def on_open_downloads(_e):
+        if is_android:
+            node.download_dir = resolve_download_dir(is_android=True)
+            download_dir_text.value = f"Папка входящих: {node.download_dir}"
+            page.update()
+
         node.download_dir.mkdir(parents=True, exist_ok=True)
+
         if os.name == "nt":
             os.startfile(str(node.download_dir))
-        else:
+            return
+
+        opened = False
+        for uri in (
+            "content://com.android.externalstorage.documents/document/primary%3ADownload%2FWorld",
+            "content://com.android.externalstorage.documents/document/primary%3ADownload",
+            "content://com.android.externalstorage.documents/root/downloads",
+        ):
+            try:
+                await ft.UrlLauncher().launch_url(uri)
+                opened = True
+                break
+            except Exception:
+                continue
+
+        if opened:
+            await show_status(f"Открыта папка: {node.download_dir}", ACCENT_BLUE)
+            return
+
+        # Резервный способ для Honor 90 (MagicOS): открываем системный файловый менеджер
+        try:
+            await ft.FilePicker().pick_files(
+                dialog_title="Входящие файлы (Загрузки / World)",
+                allow_multiple=False,
+            )
             await show_status(f"Папка входящих: {node.download_dir}", ACCENT_BLUE)
+        except Exception:
+            await show_status(f"Откройте в проводнике: {node.download_dir}", ACCENT_BLUE)
 
     open_folder_btn = ft.Button(
         content="Открыть папку",
@@ -477,7 +510,7 @@ async def main(page: ft.Page):
                         open_folder_btn,
                     ],
                 ),
-                ft.Text(f"Папка входящих: {node.download_dir}", size=11, color=TEXT_MUTED),
+                download_dir_text,
                 ft.Row(controls=[send_files_btn]),
                 progress_bar,
                 progress_label,

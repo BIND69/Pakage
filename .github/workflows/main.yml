@@ -1,9 +1,12 @@
-name: Build World v3.0 (Android APK & Windows EXE)
+name: Build World v3.0 (Android APK)
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -20,28 +23,14 @@ jobs:
           bundled-python-version: "3.14"
           build-number: ${{ github.run_number }}
 
-      - name: Upload World APK Archive
-        uses: actions/upload-artifact@v7
-        with:
-          path: ${{ steps.build.outputs.archive-path }}
-          archive: false
+      - name: Extract APK and Print SHA-256
+        run: |
+          unzip -o "${{ steps.build.outputs.archive-path }}" -d release_apk
+          sha256sum release_apk/*.apk
 
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build Windows App with Flet
-        id: build
-        uses: flet-dev/flet-build-action@v1
+      - name: Publish world.apk to GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          target: windows
-          runner-python-version: "3.14"
-          bundled-python-version: "3.14"
-          build-number: ${{ github.run_number }}
-
-      - name: Upload World Windows Archive
-        uses: actions/upload-artifact@v7
-        with:
-          path: ${{ steps.build.outputs.archive-path }}
-          archive: false
+          tag_name: v3.0.${{ github.run_number }}
+          name: World v3.0 (Build #${{ github.run_number }})
+          files: release_apk/*.apk

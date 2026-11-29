@@ -29,3 +29,4 @@ split_per_abi = true
 "android.permission.ACCESS_WIFI_STATE" = true
 "android.permission.CHANGE_WIFI_MULTICAST_STATE" = true
 "android.permission.WAKE_LOCK" = true
+"android.permission.MANAGE_EXTERNAL_STORAGE" = true

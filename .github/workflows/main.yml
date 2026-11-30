@@ -22,58 +22,56 @@ jobs:
       - name: Restore Signing Keystore
         uses: actions/cache@v4
         with:
-          path: world_release.keystore
-          key: world-release-keystore-v1
+          path: world_release.jks
+          key: world-release-keystore-v2
 
-      - name: Build Android APK with Flet
-        id: build
-        uses: flet-dev/flet-build-action@v1
-        with:
-          target: apk
-          runner-python-version: "3.12"
-          bundled-python-version: "3.12"
-          build-number: ${{ github.run_number }}
-
-      - name: Align and Sign ARM64 APK (CN=Tural)
+      - name: Prepare Signing Keystore (CN=Tural)
         run: |
-          unzip -o "${{ steps.build.outputs.archive-path }}" -d raw_apk
-          RAW_APK=$(find raw_apk -name "*arm64-v8a*.apk" | head -n 1)
-          if [ -z "$RAW_APK" ]; then
-            RAW_APK=$(find raw_apk -name "*.apk" | head -n 1)
-          fi
-          if [ -z "$RAW_APK" ]; then
-            echo "ERROR: APK файл не найден!"
-            exit 1
-          fi
-
-          if [ ! -f world_release.keystore ]; then
+          if [ ! -f "$GITHUB_WORKSPACE/world_release.jks" ]; then
             keytool -genkeypair -v \
-              -keystore world_release.keystore \
+              -keystore "$GITHUB_WORKSPACE/world_release.jks" \
+              -storetype PKCS12 \
               -alias world_key \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -storepass world2026 -keypass world2026 \
               -dname "CN=Tural, OU=Dev, O=Tural, L=Local, C=RU"
           fi
 
-          zip -d "$RAW_APK" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" "META-INF/MANIFEST.MF" 2>/dev/null || true
+      - name: Build Signed Android APK with Flet
+        id: build
+        uses: flet-dev/flet-build-action@v1
+        env:
+          FLET_ANDROID_SIGNING_KEY_STORE: ${{ github.workspace }}/world_release.jks
+          FLET_ANDROID_SIGNING_KEY_ALIAS: world_key
+          FLET_ANDROID_SIGNING_KEY_STORE_PASSWORD: world2026
+          FLET_ANDROID_SIGNING_KEY_PASSWORD: world2026
+        with:
+          target: apk
+          runner-python-version: "3.12"
+          bundled-python-version: "3.12"
+          build-number: ${{ github.run_number }}
 
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" "$HOME/Android/Sdk/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n 1)
-          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" "$HOME/Android/Sdk/build-tools" -name "zipalign" 2>/dev/null | sort -V | tail -n 1)
+      - name: Verify and Prepare Release APK
+        run: |
+          OUT_DIR="${{ steps.build.outputs.output-path }}"
+          if [ -z "$OUT_DIR" ] || [ ! -d "$OUT_DIR" ]; then
+            OUT_DIR="build/apk"
+          fi
+
+          BUILT_APK=$(find "$OUT_DIR" -name "*arm64-v8a*.apk" | head -n 1)
+          if [ -z "$BUILT_APK" ]; then
+            BUILT_APK=$(find "$OUT_DIR" -name "*.apk" | head -n 1)
+          fi
+          if [ -z "$BUILT_APK" ]; then
+            echo "ERROR: APK не найден в $OUT_DIR"
+            exit 1
+          fi
 
           mkdir -p release_apk
-          "$ZIPALIGN" -f -p 4 "$RAW_APK" aligned_world.apk
-          "$APKSIGNER" sign \
-            --ks world_release.keystore \
-            --ks-key-alias world_key \
-            --ks-pass pass:world2026 \
-            --key-pass pass:world2026 \
-            --v1-signing-enabled true \
-            --v2-signing-enabled true \
-            --v3-signing-enabled true \
-            --out release_apk/World.apk \
-            aligned_world.apk
+          cp "$BUILT_APK" release_apk/World.apk
 
-          "$APKSIGNER" verify --verbose release_apk/World.apk
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" "$HOME/Android/Sdk/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose --print-certs release_apk/World.apk
           ls -lh release_apk/World.apk
 
       - name: Publish Signed World.apk to GitHub Release

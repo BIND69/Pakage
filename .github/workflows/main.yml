@@ -1,4 +1,4 @@
-name: Build World v3.0 (Signed Android APK)
+name: Build World v3.2.1 (Signed Android APK)
 
 on:
   push:
@@ -14,10 +14,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
+
+      - name: Restore Signing Keystore
+        uses: actions/cache@v4
+        with:
+          path: world_release.keystore
+          key: world-release-keystore-v1
 
       - name: Build Android APK with Flet
         id: build
@@ -40,12 +46,16 @@ jobs:
             exit 1
           fi
 
-          keytool -genkeypair -v \
-            -keystore world_release.keystore \
-            -alias world_key \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass world2026 -keypass world2026 \
-            -dname "CN=Tural, OU=Dev, O=Tural, L=Local, C=RU"
+          if [ ! -f world_release.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore world_release.keystore \
+              -alias world_key \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass world2026 -keypass world2026 \
+              -dname "CN=Tural, OU=Dev, O=Tural, L=Local, C=RU"
+          fi
+
+          zip -d "$RAW_APK" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" "META-INF/MANIFEST.MF" 2>/dev/null || true
 
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" "$HOME/Android/Sdk/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n 1)
           ZIPALIGN=$(find "$ANDROID_HOME/build-tools" "$HOME/Android/Sdk/build-tools" -name "zipalign" 2>/dev/null | sort -V | tail -n 1)
@@ -54,6 +64,7 @@ jobs:
           "$ZIPALIGN" -f -p 4 "$RAW_APK" aligned_world.apk
           "$APKSIGNER" sign \
             --ks world_release.keystore \
+            --ks-key-alias world_key \
             --ks-pass pass:world2026 \
             --key-pass pass:world2026 \
             --v1-signing-enabled true \
@@ -63,10 +74,11 @@ jobs:
             aligned_world.apk
 
           "$APKSIGNER" verify --verbose release_apk/World.apk
+          ls -lh release_apk/World.apk
 
       - name: Publish Signed World.apk to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.0.${{ github.run_number }}
-          name: World v3.0 (Build #${{ github.run_number }})
+          tag_name: v3.2.${{ github.run_number }}
+          name: World v3.2.1 (Build #${{ github.run_number }})
           files: release_apk/World.apk

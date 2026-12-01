@@ -1,1459 +1,1077 @@
 """
-World v3.3.0 — Единое кроссплатформенное приложение на Python (Flet 1.x)
-Автор и издатель: Tural
-Один исходный код для Windows (.exe) и Android (.apk).
+World v3.3.0 — Локальное сетевое ядро (LAN Only, RFC1918)
+Включает:
+- Автообнаружение устройств по UDP 45454 и передачу файлов/текста по TCP 45455
+- Быстрый UDP-канал (WORLD_INPUT) для мультитач-тачпада, скролла, зума и жестов Windows
+- Локальный Web Drop сервер (HTTP :45456) для обмена с браузерами без установки ПО
+- Удалённый пульт управления Windows (громкость, медиа, сон/выключение, клавиатура)
+- Wake-on-LAN (Magic Packet) и автосбор MAC-адресов в локальной сети
+- LAN Cloud (фоновая синхронизация общей папки) и удалённый проводник по папке ПК
 """
 
 import asyncio
-import datetime
+import ctypes
+import hashlib
+import html
+import ipaddress
 import json
 import os
+import platform
 import re
-import sys
+import socket
+import subprocess
+import threading
 import time
+import urllib.parse
 from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
 
-import flet as ft
+DISCOVERY_PORT = 45454
+TRANSFER_PORT = 45455
+WEB_DROP_PORT = 45456
+BUFFER_SIZE = 65536
+PEER_TTL_SEC = 18.0
 
-SRC_DIR = Path(__file__).resolve().parent
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+_MOUSE_REM = {"x": 0.0, "y": 0.0}
+_EXTENDED_VKS = {0x5B, 0x25, 0x27, 0xA6, 0xA7}
 
-from core.lan_engine import (
-    WEB_DROP_PORT,
-    WorldLanNode,
-    format_bytes,
-    get_broadcast_address,
-    get_pc_telemetry,
-    is_private_lan_ip,
-    resolve_download_dir,
-    send_wake_on_lan,
-)
 
-AUTHOR_NAME = "Tural"
-APP_VERSION = "3.3.0"
-PREFS_MANUAL_KEY = "world_manual_ips_v3"
-PREFS_MACS_KEY = "world_saved_macs_v3"
-
-BG_MAIN = "#11141B"
-BG_CARD = "#1A1F2B"
-BG_ELEVATED = "#222836"
-BG_PEER_ACTIVE = "#1D3549"
-BG_LAN_PILL = "#142925"
-BORDER_LAN_PILL = "#1E463B"
-BORDER_SUBTLE = "#283042"
-
-TEXT_MAIN = "#F1F5F9"
-TEXT_MUTED = "#94A3B8"
-TEXT_DARK = "#0F172A"
-
-ACCENT_BLUE = "#7DD3FC"
-ACCENT_MINT = "#6EE7B7"
-ACCENT_CORAL = "#FDA4AF"
-ACCENT_AMBER = "#FCD34D"
-
-
-def soft_card(content: ft.Control, padding: int = 14) -> ft.Container:
-    return ft.Container(
-        content=content,
-        bgcolor=BG_CARD,
-        border=ft.Border.all(1, BORDER_SUBTLE),
-        border_radius=16,
-        padding=ft.Padding.all(padding),
-    )
-
-
-def build_qr_matrix(text: str) -> list[list[bool]]:
-    size = 21
-    grid = [[False] * size for _ in range(size)]
-    reserved = [[False] * size for _ in range(size)]
-
-    def place_finder(r0: int, c0: int):
-        for r in range(-1, 8):
-            for c in range(-1, 8):
-                rr, cc = r0 + r, c0 + c
-                if 0 <= rr < size and 0 <= cc < size:
-                    reserved[rr][cc] = True
-                    in_outer = 0 <= r <= 6 and 0 <= c <= 6 and (r in (0, 6) or c in (0, 6))
-                    in_inner = 2 <= r <= 4 and 2 <= c <= 4
-                    grid[rr][cc] = in_outer or in_inner
-
-    place_finder(0, 0)
-    place_finder(0, size - 7)
-    place_finder(size - 7, 0)
-
-    for i in range(8, size - 8):
-        reserved[6][i] = reserved[i][6] = True
-        grid[6][i] = grid[i][6] = (i % 2 == 0)
-
-    bits = []
-    for b in text.encode("utf-8"):
-        for shift in range(7, -1, -1):
-            bits.append(bool((b >> shift) & 1))
-    if not bits:
-        bits = [True, False]
-
-    idx = 0
-    for r in range(size):
-        for c in range(size):
-            if not reserved[r][c]:
-                grid[r][c] = bits[idx % len(bits)] ^ ((r + c) % 3 == 0)
-                idx += 1
-    return grid
-
-
-def make_qr_widget(url: str) -> ft.Container:
-    matrix = build_qr_matrix(url)
-    rows = []
-    for row in matrix:
-        cells = [
-            ft.Container(width=5, height=5, bgcolor="#0F172A" if cell else "#F8FAFC")
-            for cell in row
-        ]
-        rows.append(ft.Row(spacing=0, controls=cells))
-    return ft.Container(
-        content=ft.Column(spacing=0, controls=rows),
-        bgcolor="#F8FAFC",
-        padding=ft.Padding.all(8),
-        border_radius=12,
-    )
-
-
-async def main(page: ft.Page):
-    is_android = page.platform == ft.PagePlatform.ANDROID
-    os_tag = "ANDROID" if is_android else "WIN"
-
-    page.title = f"World v{APP_VERSION} — Локальный обмен данными"
-    page.theme_mode = ft.ThemeMode.DARK
-    page.bgcolor = BG_MAIN
-    page.padding = ft.Padding.all(0)
-    page.scroll = ft.ScrollMode.AUTO
-
-    if not is_android:
-        page.window.width = 1220
-        page.window.height = 760
-        page.window.min_width = 900
-        page.window.min_height = 620
-
-    loop = asyncio.get_running_loop()
-    event_queue: asyncio.Queue = asyncio.Queue()
-
-    def enqueue_event(event_type: str, payload: dict):
-        loop.call_soon_threadsafe(event_queue.put_nowait, (event_type, payload))
-
-    download_dir = resolve_download_dir(is_android=is_android)
-    node = WorldLanNode(
-        os_tag=os_tag,
-        download_dir=download_dir,
-        on_event=enqueue_event,
-    )
-
-    state = {
-        "peers": {},
-        "selected_ip": "",
-        "logs": [],
-        "feed": [],
-        "mobile_tab": "feed",
-    }
-
-    # ── СТАТУС-БАННЕР ────────────────────────────────────────────────────────
-
-    status_text = ft.Text("", size=12, weight=ft.FontWeight.W_600, color=ACCENT_MINT)
-    status_bar = ft.Container(
-        content=status_text,
-        bgcolor=BG_CARD,
-        border=ft.Border.all(1, BORDER_SUBTLE),
-        border_radius=12,
-        padding=ft.Padding.symmetric(horizontal=14, vertical=8),
-        visible=False,
-    )
-    banner_task_ref = {"task": None}
-
-    async def show_status(msg: str, color: str = ACCENT_MINT, duration: float = 3.2):
-        status_text.value = msg
-        status_text.color = color
-        status_bar.visible = True
-        page.update()
-        prev = banner_task_ref["task"]
-        if prev and not prev.done():
-            prev.cancel()
-
-        async def _hide():
-            try:
-                await asyncio.sleep(duration)
-                status_bar.visible = False
-                page.update()
-            except asyncio.CancelledError:
-                pass
-
-        banner_task_ref["task"] = asyncio.create_task(_hide())
-
-    # ── ШАПКА ПРИЛОЖЕНИЯ ─────────────────────────────────────────────────────
-
-    ip_badge_text = ft.Text(f"IP: {node.local_ip}", size=12, font_family="Consolas", color=TEXT_MAIN)
-
-    async def on_copy_own_ip(_e):
-        await ft.Clipboard().set(node.local_ip)
-        await show_status(f"Ваш IP {node.local_ip} скопирован в буфер", ACCENT_BLUE)
-
-    ip_badge = ft.Container(
-        content=ip_badge_text,
-        bgcolor=BG_ELEVATED,
-        border=ft.Border.all(1, BORDER_SUBTLE),
-        border_radius=10,
-        padding=ft.Padding.symmetric(horizontal=10, vertical=6),
-        ink=True,
-        on_click=on_copy_own_ip,
-    )
-
-    async def on_scan_click(_e):
-        node.scan_now()
-        ip_badge_text.value = f"IP: {node.local_ip}"
-        web_drop_url_text.value = f"http://{node.local_ip}:{WEB_DROP_PORT}"
-        await show_status("Поиск устройств в локальной сети...", ACCENT_BLUE)
-
-    scan_btn = ft.Button(
-        content="Поиск",
-        icon=ft.Icons.REFRESH_ROUNDED,
-        bgcolor=BG_ELEVATED,
-        color=TEXT_MAIN,
-        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=12)),
-        on_click=on_scan_click,
-    )
-
-    async def on_toggle_cloud(e):
-        node.lan_cloud_enabled = bool(e.control.value)
-        await show_status(
-            f"LAN Cloud ({node.sync_dir.name}): {'включён' if node.lan_cloud_enabled else 'выключен'}",
-            ACCENT_MINT if node.lan_cloud_enabled else TEXT_MUTED,
-        )
-
-    cloud_switch = ft.Switch(
-        label="Cloud",
-        value=False,
-        active_color=ACCENT_MINT,
-        on_change=on_toggle_cloud,
-    )
-
-    lan_pill = ft.Container(
-        content=ft.Text("● LAN", size=12, weight=ft.FontWeight.W_600, color=ACCENT_MINT),
-        bgcolor=BG_LAN_PILL,
-        border=ft.Border.all(1, BORDER_LAN_PILL),
-        border_radius=10,
-        padding=ft.Padding.symmetric(horizontal=10, vertical=6),
-    )
-
-    header_card = soft_card(
-        ft.Row(
-            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            wrap=True,
-            controls=[
-                ft.Row(
-                    spacing=8,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    controls=[
-                        ft.Text(f"World v{APP_VERSION[:3]}", size=20, weight=ft.FontWeight.BOLD, color=ACCENT_BLUE),
-                        ip_badge,
-                        lan_pill,
-                    ],
-                ),
-                ft.Row(
-                    spacing=8,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    controls=[cloud_switch, scan_btn],
-                ),
-            ],
-        ),
-        padding=12,
-    )
-
-    # ── ЛЕВАЯ КОЛОНКА: УСТРОЙСТВА, WOL И WEB DROP ────────────────────────────
-
-    peers_count_text = ft.Text("0", size=12, weight=ft.FontWeight.BOLD, color=ACCENT_BLUE)
-    peers_list_col = ft.Column(spacing=8)
-    pad_target_label = ft.Text("ПК не выбран — выберите во вкладке Лента", size=11, color=ACCENT_CORAL)
-
-    def update_pad_target_label():
-        sel = state["selected_ip"]
-        info = state["peers"].get(sel)
-        if sel and info:
-            pad_target_label.value = f"ПК: {info.get('name', sel)} ({sel})"
-            pad_target_label.color = ACCENT_MINT
-        else:
-            pad_target_label.value = "ПК не выбран — выберите во вкладке Лента"
-            pad_target_label.color = ACCENT_CORAL
-
-    async def save_prefs():
-        try:
-            await ft.SharedPreferences().set(PREFS_MANUAL_KEY, json.dumps(list(node.manual_peers.keys())))
-            await ft.SharedPreferences().set(PREFS_MACS_KEY, json.dumps(node.known_macs))
-        except Exception:
-            pass
-
-    async def on_wol_click(target_ip: str):
-        mac = node.get_mac_for_ip(target_ip)
-        if not mac:
-            await show_status("MAC-адрес ПК ещё не сохранён (подключитесь при включённом ПК)", ACCENT_CORAL)
-            return
-        ok = send_wake_on_lan(mac, get_broadcast_address(target_ip))
-        if ok:
-            await save_prefs()
-            await show_status(f"Magic Packet (WOL) отправлен на {mac}", ACCENT_AMBER)
-        else:
-            await show_status("Не удалось отправить пакет WOL", ACCENT_CORAL)
-
-    def render_peers():
-        peers = state["peers"]
-        peers_count_text.value = str(len(peers))
-        peers_list_col.controls.clear()
-
-        if not peers:
-            state["selected_ip"] = ""
-            update_pad_target_label()
-            peers_list_col.controls.append(
-                ft.Container(
-                    content=ft.Text(
-                        "Поиск по UDP 45454...\nЗапустите World на втором устройстве или добавьте IP ниже.",
-                        size=12,
-                        color=TEXT_MUTED,
-                        text_align=ft.TextAlign.CENTER,
-                    ),
-                    bgcolor=BG_ELEVATED,
-                    border_radius=12,
-                    padding=ft.Padding.all(14),
-                    alignment=ft.Alignment(0, 0),
-                )
-            )
-            page.update()
-            return
-
-        if state["selected_ip"] not in peers:
-            state["selected_ip"] = next(iter(peers.keys()))
-
-        update_pad_target_label()
-
-        for ip, info in peers.items():
-            is_selected = ip == state["selected_ip"]
-            tag = info.get("os", "LAN")
-            badge_bg = "#1E3A5F" if tag == "WIN" else ("#163D34" if tag == "ANDROID" else "#2B3347")
-            badge_fg = ACCENT_BLUE if tag == "WIN" else (ACCENT_MINT if tag == "ANDROID" else TEXT_MAIN)
-
-            async def _on_select(_e, target=ip, name=info.get("name", ip)):
-                state["selected_ip"] = target
-                render_peers()
-                await show_status(f"Выбрано: {name} ({target})", ACCENT_BLUE)
-
-            sub_row = [
-                ft.Text(ip, size=11, font_family="Consolas", color=ACCENT_BLUE if is_selected else TEXT_MUTED),
-            ]
-            if tag == "WIN" or info.get("mac"):
-                sub_row.append(
-                    ft.TextButton(
-                        content="⚡ WOL",
-                        style=ft.ButtonStyle(color=ACCENT_AMBER, padding=ft.Padding.symmetric(horizontal=6, vertical=0)),
-                        on_click=lambda _e, target=ip: page.run_task(on_wol_click, target),
-                    )
-                )
-
-            row_controls = [
-                ft.Container(
-                    content=ft.Text(tag, size=10, weight=ft.FontWeight.BOLD, color=badge_fg),
-                    bgcolor=badge_bg,
-                    border_radius=8,
-                    padding=ft.Padding.symmetric(horizontal=8, vertical=4),
-                    width=60,
-                    alignment=ft.Alignment(0, 0),
-                ),
-                ft.Column(
-                    spacing=2,
-                    expand=True,
-                    controls=[
-                        ft.Text(info.get("name", "Device"), size=13, weight=ft.FontWeight.W_600, color=TEXT_MAIN),
-                        ft.Row(spacing=6, controls=sub_row),
-                    ],
-                ),
-            ]
-
-            if info.get("manual"):
-                async def _on_remove(_e, target=ip):
-                    node.remove_manual_peer(target)
-                    await save_prefs()
-
-                row_controls.append(
-                    ft.IconButton(
-                        icon=ft.Icons.CLOSE_ROUNDED,
-                        icon_size=16,
-                        icon_color=TEXT_MUTED,
-                        on_click=_on_remove,
-                    )
-                )
-
-            peers_list_col.controls.append(
-                ft.Container(
-                    content=ft.Row(spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=row_controls),
-                    bgcolor=BG_PEER_ACTIVE if is_selected else BG_ELEVATED,
-                    border=ft.Border.all(1, ACCENT_BLUE if is_selected else BORDER_SUBTLE),
-                    border_radius=12,
-                    padding=ft.Padding.symmetric(horizontal=10, vertical=8),
-                    ink=True,
-                    on_click=_on_select,
-                )
-            )
-        page.update()
-
-    manual_ip_field = ft.TextField(
-        hint_text="192.168.1.42",
-        text_size=13,
-        bgcolor=BG_CARD,
-        border_color=BORDER_SUBTLE,
-        focused_border_color=ACCENT_BLUE,
-        border_radius=10,
-        content_padding=ft.Padding.symmetric(horizontal=10, vertical=8),
-        expand=True,
-    )
-
-    async def on_add_manual_ip(_e):
-        ip = (manual_ip_field.value or "").strip()
-        if node.add_manual_peer(ip):
-            manual_ip_field.value = ""
-            state["selected_ip"] = ip
-            await save_prefs()
-            await show_status(f"Добавлен IP: {ip}", ACCENT_MINT)
-        else:
-            await show_status("Введите локальный IP (192.168.x.x / 10.x.x.x)", ACCENT_CORAL)
-
-    manual_ip_field.on_submit = on_add_manual_ip
-
-    peers_card = soft_card(
-        ft.Column(
-            spacing=10,
-            controls=[
-                ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    controls=[
-                        ft.Text("Устройства в сети", size=15, weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
-                        ft.Container(
-                            content=peers_count_text,
-                            bgcolor=BG_ELEVATED,
-                            border_radius=8,
-                            padding=ft.Padding.symmetric(horizontal=8, vertical=2),
-                        ),
-                    ],
-                ),
-                peers_list_col,
-                ft.Row(
-                    spacing=8,
-                    controls=[
-                        manual_ip_field,
-                        ft.Button(
-                            content="+",
-                            bgcolor=ACCENT_BLUE,
-                            color=TEXT_DARK,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                            on_click=on_add_manual_ip,
-                        ),
-                    ],
-                ),
-            ],
-        )
-    )
-
-    web_drop_url = f"http://{node.local_ip}:{WEB_DROP_PORT}"
-    web_drop_url_text = ft.Text(web_drop_url, size=12, font_family="Consolas", color=ACCENT_BLUE)
-
-    async def on_copy_webdrop(_e):
-        await ft.Clipboard().set(web_drop_url_text.value)
-        await show_status("Ссылка Web Drop скопирована", ACCENT_BLUE)
-
-    web_drop_card = soft_card(
-        ft.Column(
-            spacing=8,
-            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            controls=[
-                ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    controls=[
-                        ft.Text("Локальный Web Drop", size=14, weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
-                        ft.Switch(
-                            value=node.web_drop_enabled,
-                            active_color=ACCENT_MINT,
-                            on_change=lambda e: setattr(node, "web_drop_enabled", bool(e.control.value)),
-                        ),
-                    ],
-                ),
-                make_qr_widget(web_drop_url),
-                ft.Container(content=web_drop_url_text, ink=True, on_click=on_copy_webdrop),
-                ft.Text("Откройте в браузере любого устройства в Wi-Fi", size=11, color=TEXT_MUTED, text_align=ft.TextAlign.CENTER),
-            ],
-        )
-    )
-
-    # ── ЦЕНТРАЛЬНАЯ КОЛОНКА: ИСТОРИЯ И ЛЕНТА СЕССИИ ──────────────────────────
-
-    feed_list_col = ft.Column(spacing=8, scroll=ft.ScrollMode.AUTO, height=310 if not is_android else 220)
-    progress_bar = ft.ProgressBar(value=0, color=ACCENT_BLUE, bgcolor=BG_ELEVATED, height=6, border_radius=4)
-    progress_label = ft.Text("Готов к обмену по LAN (TCP 45455)", size=11, color=TEXT_MUTED)
-    download_dir_text = ft.Text(f"Папка: {node.download_dir}", size=11, color=TEXT_MUTED)
-
-    def add_feed_item(kind: str, title: str, subtitle: str, payload_text: str = "", file_path: str = ""):
-        ts = datetime.datetime.now().strftime("%H:%M")
-        state["feed"].insert(0, {
-            "kind": kind,
-            "title": title,
-            "subtitle": subtitle,
-            "text": payload_text,
-            "path": file_path,
-            "ts": ts,
-        })
-        state["feed"] = state["feed"][:25]
-        render_feed()
-
-    def render_feed():
-        feed_list_col.controls.clear()
-        if not state["feed"]:
-            feed_list_col.controls.append(
-                ft.Container(
-                    content=ft.Text(
-                        "Лента сессии пуста.\nОтправьте файл, ссылку, код или сообщение ниже.",
-                        size=12,
-                        color=TEXT_MUTED,
-                        text_align=ft.TextAlign.CENTER,
-                    ),
-                    bgcolor=BG_ELEVATED,
-                    border_radius=12,
-                    padding=ft.Padding.all(20),
-                    alignment=ft.Alignment(0, 0),
-                )
-            )
-            page.update()
-            return
-
-        for item in state["feed"]:
-            kind = item["kind"]
-            action_btn = None
-
-            if kind == "link":
-                async def _open_url(_e, url=item["text"]):
-                    await ft.UrlLauncher().launch_url(url)
-
-                action_btn = ft.Button(
-                    content="Открыть ссылку",
-                    icon=ft.Icons.OPEN_IN_NEW_ROUNDED,
-                    bgcolor="#1E3A5F",
-                    color=ACCENT_BLUE,
-                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
-                    on_click=_open_url,
-                )
-            elif kind in ("text", "code"):
-                async def _copy_txt(_e, txt=item["text"]):
-                    await ft.Clipboard().set(txt)
-                    await show_status("Скопировано в буфер обмена", ACCENT_MINT)
-
-                action_btn = ft.Button(
-                    content="Копировать",
-                    icon=ft.Icons.CONTENT_COPY_ROUNDED,
-                    bgcolor=BG_CARD,
-                    color=ACCENT_MINT,
-                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
-                    on_click=_copy_txt,
-                )
-            elif kind == "file" and os.name == "nt" and item["path"]:
-                action_btn = ft.Button(
-                    content="Открыть",
-                    icon=ft.Icons.FILE_OPEN_ROUNDED,
-                    bgcolor=BG_CARD,
-                    color=ACCENT_BLUE,
-                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
-                    on_click=lambda _e, fp=item["path"]: os.startfile(fp),
-                )
-
-            card_controls = [
-                ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    controls=[
-                        ft.Text(item["title"], size=13, weight=ft.FontWeight.W_600, color=TEXT_MAIN, expand=True),
-                        ft.Text(item["ts"], size=11, color=TEXT_MUTED),
-                    ],
-                ),
-                ft.Text(
-                    item["subtitle"],
-                    size=12,
-                    font_family="Consolas" if kind in ("code", "link") else None,
-                    color=ACCENT_BLUE if kind == "link" else TEXT_MUTED,
-                    selectable=True,
-                ),
-            ]
-            if action_btn:
-                card_controls.append(ft.Row(controls=[action_btn]))
-
-            feed_list_col.controls.append(
-                ft.Container(
-                    content=ft.Column(spacing=6, controls=card_controls),
-                    bgcolor=BG_ELEVATED,
-                    border=ft.Border.all(1, BORDER_SUBTLE),
-                    border_radius=12,
-                    padding=ft.Padding.all(10),
-                )
-            )
-        page.update()
-
-    async def on_open_downloads(_e):
-        if is_android:
-            node.download_dir = resolve_download_dir(is_android=True)
-            download_dir_text.value = f"Папка: {node.download_dir}"
-            page.update()
-
-        node.download_dir.mkdir(parents=True, exist_ok=True)
-        if os.name == "nt":
-            os.startfile(str(node.download_dir))
-            return
-
-        for uri in (
-            "content://com.android.externalstorage.documents/document/primary%3ADownload%2FWorld",
-            "content://com.android.externalstorage.documents/document/primary%3ADownload",
-            "content://com.android.externalstorage.documents/root/downloads",
-        ):
-            try:
-                await ft.UrlLauncher().launch_url(uri)
-                await show_status(f"Открыта папка: {node.download_dir}", ACCENT_BLUE)
-                return
-            except Exception:
-                continue
-
-        try:
-            await ft.FilePicker().pick_files(dialog_title="Входящие файлы (Загрузки / World)", allow_multiple=False)
-        except Exception:
-            await show_status(f"Откройте в проводнике: {node.download_dir}", ACCENT_BLUE)
-
-    async def on_pick_and_send_files(_e):
-        target_ip = state["selected_ip"]
-        if not target_ip:
-            await show_status("Сначала выберите устройство в списке", ACCENT_CORAL)
-            return
-
-        files = await ft.FilePicker().pick_files(dialog_title="Выберите файлы для отправки", allow_multiple=True)
-        if not files:
-            return
-        paths = [f.path for f in files if getattr(f, "path", None)]
-        if not paths:
-            return
-
-        await show_status(f"Отправка ({len(paths)}) на {target_ip}...", ACCENT_BLUE)
-
-        def _send_batch() -> int:
-            return sum(1 for fp in paths if node.send_file(target_ip, fp))
-
-        ok_count = await asyncio.to_thread(_send_batch)
-        if ok_count == len(paths):
-            progress_bar.value = 1.0
-            progress_label.value = f"Отправлено файлов: {ok_count}"
-            progress_label.color = ACCENT_MINT
-            for fp in paths:
-                p = Path(fp)
-                add_feed_item("file", f"Отправлен: {p.name}", f"{format_bytes(p.stat().st_size)} -> {target_ip}", file_path=fp)
-            await show_status("Файлы успешно доставлены", ACCENT_MINT)
-        else:
-            progress_label.color = ACCENT_CORAL
-            await show_status(f"Доставлено {ok_count} из {len(paths)}", ACCENT_CORAL)
-        page.update()
-
-    msg_input = ft.TextField(
-        hint_text="Текст, код подтверждения или ссылка...",
-        text_size=13,
-        bgcolor=BG_ELEVATED,
-        border_color=BORDER_SUBTLE,
-        focused_border_color=ACCENT_MINT,
-        border_radius=12,
-        expand=True,
-    )
-
-    def classify_text(txt: str) -> str:
-        if re.match(r"^https?://\S+$", txt.strip()):
-            return "link"
-        if "\n" in txt or "{" in txt or "def " in txt or "import " in txt:
-            return "code"
-        return "text"
-
-    async def on_send_text(_e):
-        target_ip = state["selected_ip"]
-        txt = (msg_input.value or "").strip()
-        if not target_ip or not txt:
-            await show_status("Выберите получателя и введите текст", ACCENT_CORAL)
-            return
-        ok = await asyncio.to_thread(node.send_text, target_ip, txt)
-        if ok:
-            msg_input.value = ""
-            add_feed_item(classify_text(txt), f"Отправлено -> {target_ip}", txt, payload_text=txt)
-            await show_status("Сообщение отправлено", ACCENT_MINT)
-        else:
-            await show_status("Не удалось отправить сообщение", ACCENT_CORAL)
-
-    msg_input.on_submit = on_send_text
-
-    gallery_switch = ft.Switch(
-        label="В Галерею",
-        value=False,
-        active_color=ACCENT_MINT,
-        visible=is_android,
-        on_change=lambda e: setattr(node, "auto_media_gallery", bool(e.control.value)),
-    )
-
-    feed_card = soft_card(
-        ft.Column(
-            spacing=10,
-            controls=[
-                ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    controls=[
-                        ft.Text("Лента сессии", size=15, weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
-                        ft.Row(
-                            spacing=4,
-                            controls=[
-                                gallery_switch,
-                                ft.IconButton(
-                                    icon=ft.Icons.DELETE_SWEEP_ROUNDED,
-                                    icon_size=18,
-                                    icon_color=TEXT_MUTED,
-                                    tooltip="Очистить ленту",
-                                    on_click=lambda _e: (state["feed"].clear(), render_feed()),
-                                ),
-                            ],
-                        ),
-                    ],
-                ),
-                feed_list_col,
-                ft.Row(
-                    spacing=8,
-                    controls=[
-                        msg_input,
-                        ft.Button(
-                            content="Отпр.",
-                            icon=ft.Icons.SEND_ROUNDED,
-                            bgcolor=ACCENT_MINT,
-                            color=TEXT_DARK,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=12)),
-                            on_click=on_send_text,
-                        ),
-                    ],
-                ),
-                ft.Row(
-                    spacing=8,
-                    controls=[
-                        ft.Button(
-                            content="Файлы...",
-                            icon=ft.Icons.UPLOAD_FILE_ROUNDED,
-                            bgcolor=ACCENT_BLUE,
-                            color=TEXT_DARK,
-                            expand=True,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=12)),
-                            on_click=on_pick_and_send_files,
-                        ),
-                        ft.Button(
-                            content="Папка",
-                            icon=ft.Icons.FOLDER_OPEN_ROUNDED,
-                            bgcolor=BG_ELEVATED,
-                            color=TEXT_MAIN,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=12)),
-                            on_click=on_open_downloads,
-                        ),
-                    ],
-                ),
-                download_dir_text,
-                progress_bar,
-                progress_label,
-            ],
-        )
-    )
-
-    # ── ПРАВАЯ КОЛОНКА / ВКЛАДКИ: МОНИТОР ПК, ПУЛЬТ, ТАЧПАД И ФАЙЛЫ ПК ────────
-
-    cpu_label = ft.Text("CPU: —", size=12, color=TEXT_MAIN)
-    cpu_bar = ft.ProgressBar(value=0.0, color=ACCENT_MINT, bgcolor=BG_ELEVATED, height=8, border_radius=4)
-    ram_label = ft.Text("RAM: —", size=12, color=TEXT_MAIN)
-    ram_bar = ft.ProgressBar(value=0.0, color=ACCENT_BLUE, bgcolor=BG_ELEVATED, height=8, border_radius=4)
-
-    monitor_card = soft_card(
-        ft.Column(
-            spacing=8,
-            controls=[
-                ft.Text("Монитор ПК", size=15, weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
-                cpu_label,
-                cpu_bar,
-                ram_label,
-                ram_bar,
-            ],
-        )
-    )
-
-    async def send_remote_cmd(action: str, **kwargs):
-        target_ip = state["selected_ip"]
-        if not target_ip:
-            await show_status("Выберите ПК в списке устройств", ACCENT_CORAL)
-            return
-        res = await asyncio.to_thread(node.send_command, target_ip, action, **kwargs)
-        if res.get("ok") and res.get("msg"):
-            await show_status(res["msg"], ACCENT_MINT)
-        elif not res.get("ok"):
-            await show_status(res.get("error", "ПК не ответил на команду"), ACCENT_CORAL)
-
-    remote_card = soft_card(
-        ft.Column(
-            spacing=10,
-            controls=[
-                ft.Text("Пульт управления ПК", size=15, weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
-                ft.Row(
-                    spacing=8,
-                    controls=[
-                        ft.Button(
-                            content="⚡ Разбудить (WOL)",
-                            bgcolor="#3B2F14",
-                            color=ACCENT_AMBER,
-                            expand=True,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                            on_click=lambda _e: page.run_task(on_wol_click, state["selected_ip"]),
-                        ),
-                    ],
-                ),
-                ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    controls=[
-                        ft.IconButton(icon=ft.Icons.VOLUME_DOWN_ROUNDED, on_click=lambda _e: page.run_task(send_remote_cmd, "vol_down")),
-                        ft.IconButton(icon=ft.Icons.VOLUME_OFF_ROUNDED, on_click=lambda _e: page.run_task(send_remote_cmd, "vol_mute")),
-                        ft.IconButton(icon=ft.Icons.VOLUME_UP_ROUNDED, on_click=lambda _e: page.run_task(send_remote_cmd, "vol_up")),
-                    ],
-                ),
-                ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    controls=[
-                        ft.IconButton(icon=ft.Icons.SKIP_PREVIOUS_ROUNDED, on_click=lambda _e: page.run_task(send_remote_cmd, "media_prev")),
-                        ft.IconButton(icon=ft.Icons.PLAY_ARROW_ROUNDED, on_click=lambda _e: page.run_task(send_remote_cmd, "media_play")),
-                        ft.IconButton(icon=ft.Icons.SKIP_NEXT_ROUNDED, on_click=lambda _e: page.run_task(send_remote_cmd, "media_next")),
-                    ],
-                ),
-                ft.Row(
-                    spacing=8,
-                    controls=[
-                        ft.Button(
-                            content="Блок",
-                            bgcolor=BG_ELEVATED,
-                            color=TEXT_MAIN,
-                            expand=True,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                            on_click=lambda _e: page.run_task(send_remote_cmd, "lock"),
-                        ),
-                        ft.Button(
-                            content="Сон",
-                            bgcolor=BG_ELEVATED,
-                            color=ACCENT_BLUE,
-                            expand=True,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                            on_click=lambda _e: page.run_task(send_remote_cmd, "sleep"),
-                        ),
-                        ft.Button(
-                            content="Выкл",
-                            bgcolor="#3B1822",
-                            color=ACCENT_CORAL,
-                            expand=True,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                            on_click=lambda _e: page.run_task(send_remote_cmd, "shutdown"),
-                        ),
-                    ],
-                ),
-            ],
-        )
-    )
-
-    # ── МУЛЬТИТАЧ-ТАЧПАД И КЛАВИАТУРА (ДЛЯ HONOR 90) ─────────────────────────
-
-    pad_cfg = {
-        "sens": 2.2,
-        "dragging": False,
-        "max_pointers": 0,
-        "prev_pointers": 0,
-        "start_ts": 0.0,
-        "last_pt": None,
-        "total_dx": 0.0,
-        "total_dy": 0.0,
-        "travel": 0.0,
-        "last_scale": 1.0,
-        "zoom_acc": 0.0,
-        "zooming": False,
-        "swipe_fired": False,
-    }
-
-    remote_type_field = ft.TextField(
-        hint_text="Ввод текста в активное окно ПК...",
-        text_size=13,
-        bgcolor=BG_ELEVATED,
-        border_color=BORDER_SUBTLE,
-        border_radius=10,
-        content_padding=ft.Padding.symmetric(horizontal=10, vertical=8),
-        expand=True,
-    )
-
-    async def on_remote_type(_e):
-        txt = remote_type_field.value or ""
-        if not txt:
-            return
-        remote_type_field.value = ""
-        page.update()
-        await send_remote_cmd("type_text", text=txt, enter=True)
-
-    remote_type_field.on_submit = on_remote_type
-
-    def _get_focal_point(e):
-        for attr in ("local_focal_point", "focal_point", "local_position"):
-            pt = getattr(e, attr, None)
-            if pt is not None:
-                return float(getattr(pt, "x", 0.0) or 0.0), float(getattr(pt, "y", 0.0) or 0.0)
-        fx = getattr(e, "local_focal_point_x", getattr(e, "focal_point_x", None))
-        fy = getattr(e, "local_focal_point_y", getattr(e, "focal_point_y", None))
-        if fx is not None and fy is not None:
-            return float(fx), float(fy)
-        return None
-
-    def _get_focal_delta(e, prev_pt):
-        d = getattr(e, "focal_point_delta", None)
-        if d is not None:
-            dx = float(getattr(d, "x", 0.0) or 0.0)
-            dy = float(getattr(d, "y", 0.0) or 0.0)
-            if dx != 0.0 or dy != 0.0:
-                return dx, dy
-        dx = getattr(e, "focal_point_delta_x", None)
-        dy = getattr(e, "focal_point_delta_y", None)
-        if dx is not None and dy is not None and (dx != 0.0 or dy != 0.0):
-            return float(dx), float(dy)
-        cur = _get_focal_point(e)
-        if cur is not None and prev_pt is not None:
-            return cur[0] - prev_pt[0], cur[1] - prev_pt[1]
-        return 0.0, 0.0
-
-    def send_gesture(action: str, label: str = ""):
-        target_ip = state["selected_ip"]
-        if not target_ip:
-            page.run_task(show_status, "Сначала выберите ПК во вкладке Лента", ACCENT_CORAL)
-            return
-        node.send_fast_input(target_ip, action)
-        if label:
-            page.run_task(show_status, label, ACCENT_BLUE, 1.4)
-
-    def on_pad_click(button: str = "left", count: int = 1):
-        target_ip = state["selected_ip"]
-        if not target_ip:
-            page.run_task(show_status, "Сначала выберите ПК во вкладке Лента", ACCENT_CORAL)
-            return
-        node.send_fast_input(target_ip, "mouse_click", button=button, count=count)
-
-    drag_btn = ft.Button(
-        content="Зажать",
-        bgcolor=BG_ELEVATED,
-        color=TEXT_MAIN,
-        expand=True,
-        height=40,
-        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-    )
-
-    def set_drag_lock(enabled: bool):
-        target_ip = state["selected_ip"]
-        if enabled and not target_ip:
-            page.run_task(show_status, "Сначала выберите ПК во вкладке Лента", ACCENT_CORAL)
-            return
-        if pad_cfg["dragging"] == enabled:
-            return
-        pad_cfg["dragging"] = enabled
-        drag_btn.bgcolor = ACCENT_AMBER if enabled else BG_ELEVATED
-        drag_btn.color = TEXT_DARK if enabled else TEXT_MAIN
-        drag_btn.content = "Отпуст." if enabled else "Зажать"
-        if target_ip:
-            node.send_fast_input(target_ip, "mouse_down" if enabled else "mouse_up", button="left")
-        page.update()
-
-    drag_btn.on_click = lambda _e: set_drag_lock(not pad_cfg["dragging"])
-
-    def on_pad_single_tap(_e):
-        if pad_cfg["dragging"]:
-            set_drag_lock(False)
-            return
-        on_pad_click("left", 1)
-
-    def on_pad_scale_start(e):
-        pcount = int(getattr(e, "pointer_count", 1) or 1)
-        pad_cfg["max_pointers"] = pcount
-        pad_cfg["prev_pointers"] = pcount
-        pad_cfg["start_ts"] = time.monotonic()
-        pad_cfg["last_pt"] = _get_focal_point(e)
-        pad_cfg["total_dx"] = 0.0
-        pad_cfg["total_dy"] = 0.0
-        pad_cfg["travel"] = 0.0
-        pad_cfg["last_scale"] = 1.0
-        pad_cfg["zoom_acc"] = 0.0
-        pad_cfg["zooming"] = False
-        pad_cfg["swipe_fired"] = False
-
-    def on_pad_scale_update(e):
-        target_ip = state["selected_ip"]
-        if not target_ip:
-            return
-        pcount = int(getattr(e, "pointer_count", 1) or 1)
-        cur_pt = _get_focal_point(e)
-        cur_scale = float(getattr(e, "scale", 1.0) or 1.0)
-
-        if pcount > pad_cfg["max_pointers"]:
-            pad_cfg["max_pointers"] = pcount
-
-        # При смене числа пальцев сбрасываем опорную точку, чтобы курсор не прыгал
-        if pcount != pad_cfg["prev_pointers"]:
-            pad_cfg["prev_pointers"] = pcount
-            pad_cfg["last_pt"] = cur_pt
-            pad_cfg["last_scale"] = cur_scale
-            return
-
-        dx, dy = _get_focal_delta(e, pad_cfg["last_pt"])
-        pad_cfg["last_pt"] = cur_pt
-        pad_cfg["total_dx"] += dx
-        pad_cfg["total_dy"] += dy
-        pad_cfg["travel"] += (dx * dx + dy * dy) ** 0.5
-
-        max_p = pad_cfg["max_pointers"]
-
-        if max_p == 1:
-            if dx != 0.0 or dy != 0.0:
-                node.send_fast_input(target_ip, "mouse_move", dx=dx, dy=dy, sens=pad_cfg["sens"])
-            return
-
-        if max_p == 2 and pcount == 2:
-            scale_diff = cur_scale - pad_cfg["last_scale"]
-            pad_cfg["last_scale"] = cur_scale
-            if abs(cur_scale - 1.0) > 0.14:
-                pad_cfg["zooming"] = True
-
-            if pad_cfg["zooming"]:
-                pad_cfg["zoom_acc"] += scale_diff
-                if abs(pad_cfg["zoom_acc"]) >= 0.07:
-                    step = 1 if pad_cfg["zoom_acc"] > 0 else -1
-                    pad_cfg["zoom_acc"] = 0.0
-                    node.send_fast_input(target_ip, "mouse_zoom", delta=step)
-            elif pad_cfg["travel"] > 4.0:
-                if abs(dy) >= abs(dx) and abs(dy) > 0.4:
-                    node.send_fast_input(target_ip, "mouse_scroll", dy=dy)
-                elif abs(dx) > 0.4:
-                    node.send_fast_input(target_ip, "mouse_hscroll", dx=dx)
-            return
-
-        if max_p == 3 and pcount == 3 and not pad_cfg["swipe_fired"]:
-            if abs(pad_cfg["total_dy"]) >= 55.0 and abs(pad_cfg["total_dy"]) > abs(pad_cfg["total_dx"]):
-                pad_cfg["swipe_fired"] = True
-                if pad_cfg["total_dy"] < 0:
-                    send_gesture("gesture_task_view", "Обзор окон (Win + Tab)")
-                else:
-                    send_gesture("gesture_desktop", "Рабочий стол (Win + D)")
-            elif abs(pad_cfg["total_dx"]) >= 55.0:
-                pad_cfg["swipe_fired"] = True
-                if pad_cfg["total_dx"] > 0:
-                    send_gesture("gesture_alt_tab", "Следующее окно (Alt + Tab)")
-                else:
-                    send_gesture("gesture_alt_shift_tab", "Предыдущее окно")
-            return
-
-        if max_p >= 4 and pcount >= 4 and not pad_cfg["swipe_fired"]:
-            if abs(pad_cfg["total_dx"]) >= 55.0 and abs(pad_cfg["total_dx"]) > abs(pad_cfg["total_dy"]):
-                pad_cfg["swipe_fired"] = True
-                if pad_cfg["total_dx"] > 0:
-                    send_gesture("gesture_desk_prev", "Предыдущий рабочий стол")
-                else:
-                    send_gesture("gesture_desk_next", "Следующий рабочий стол")
-            elif abs(pad_cfg["total_dy"]) >= 55.0:
-                pad_cfg["swipe_fired"] = True
-                if pad_cfg["total_dy"] < 0:
-                    send_gesture("gesture_task_view", "Обзор окон (Win + Tab)")
-                else:
-                    send_gesture("gesture_desktop", "Рабочий стол (Win + D)")
-
-    def on_pad_scale_end(_e):
-        target_ip = state["selected_ip"]
-        elapsed = time.monotonic() - pad_cfg["start_ts"]
-        if (
-            target_ip
-            and not pad_cfg["swipe_fired"]
-            and not pad_cfg["zooming"]
-            and elapsed < 0.35
-            and pad_cfg["travel"] < 16.0
-        ):
-            if pad_cfg["max_pointers"] == 2:
-                node.send_fast_input(target_ip, "mouse_click", button="right", count=1)
-            elif pad_cfg["max_pointers"] == 3:
-                node.send_fast_input(target_ip, "mouse_click", button="middle", count=1)
-            elif pad_cfg["max_pointers"] >= 4:
-                send_gesture("gesture_notifications", "Центр уведомлений")
-
-        pad_cfg["last_pt"] = None
-        pad_cfg["max_pointers"] = 0
-        pad_cfg["prev_pointers"] = 0
-
-    touchpad_surface = ft.GestureDetector(
-        drag_interval=16,
-        on_scale_start=on_pad_scale_start,
-        on_scale_update=on_pad_scale_update,
-        on_scale_end=on_pad_scale_end,
-        on_tap=on_pad_single_tap,
-        on_double_tap=lambda _e: on_pad_click("left", 2),
-        content=ft.Container(
-            height=225,
-            bgcolor=BG_ELEVATED,
-            border=ft.Border.all(1, ACCENT_BLUE),
-            border_radius=14,
-            alignment=ft.Alignment(0, 0),
-            content=ft.Column(
-                alignment=ft.MainAxisAlignment.CENTER,
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                spacing=4,
-                controls=[
-                    ft.Icon(ft.Icons.TOUCH_APP_ROUNDED, size=34, color=ACCENT_BLUE),
-                    ft.Text("1п — курсор • тап ЛКМ • 2x открыть", size=11, color=TEXT_MAIN),
-                    ft.Text("2п — скролл • щипок зум • тап ПКМ", size=11, color=TEXT_MUTED),
-                    ft.Text("3п — окна / стол / тап СКМ • 4п — столы", size=11, color=TEXT_MUTED),
-                ],
-            ),
-        ),
-    )
-
-    def quick_gesture_chip(icon_val, tooltip_txt: str, action: str, toast: str):
-        return ft.Container(
-            content=ft.Icon(icon_val, size=18, color=ACCENT_BLUE),
-            bgcolor=BG_ELEVATED,
-            border=ft.Border.all(1, BORDER_SUBTLE),
-            border_radius=10,
-            height=36,
-            expand=True,
-            alignment=ft.Alignment(0, 0),
-            tooltip=tooltip_txt,
-            ink=True,
-            on_click=lambda _e: send_gesture(action, toast),
-        )
-
-    quick_gestures_row = ft.Row(
-        spacing=6,
-        controls=[
-            quick_gesture_chip(ft.Icons.ARROW_BACK_ROUNDED, "Назад", "gesture_back", "Назад"),
-            quick_gesture_chip(ft.Icons.ARROW_FORWARD_ROUNDED, "Вперёд", "gesture_forward", "Вперёд"),
-            quick_gesture_chip(ft.Icons.VIEW_CAROUSEL_ROUNDED, "Обзор окон (Win+Tab)", "gesture_task_view", "Обзор окон"),
-            quick_gesture_chip(ft.Icons.SWAP_HORIZ_ROUNDED, "Переключить окно (Alt+Tab)", "gesture_alt_tab", "Alt + Tab"),
-            quick_gesture_chip(ft.Icons.DESKTOP_WINDOWS_ROUNDED, "Рабочий стол (Win+D)", "gesture_desktop", "Рабочий стол"),
-            quick_gesture_chip(ft.Icons.CHEVRON_LEFT_ROUNDED, "Пред. рабочий стол", "gesture_desk_prev", "Стол ←"),
-            quick_gesture_chip(ft.Icons.CHEVRON_RIGHT_ROUNDED, "След. рабочий стол", "gesture_desk_next", "Стол →"),
-        ],
-    )
-
-    sens_label = ft.Text("Скорость: 2.2x", size=11, color=TEXT_MUTED)
-
-    def on_sens_change(e):
-        pad_cfg["sens"] = round(float(e.control.value), 1)
-        sens_label.value = f"Скорость: {pad_cfg['sens']}x"
-        page.update()
-
-    sens_slider = ft.Slider(
-        min=1.0,
-        max=4.5,
-        divisions=14,
-        value=2.2,
-        active_color=ACCENT_BLUE,
-        expand=True,
-        on_change=on_sens_change,
-    )
-
-    touchpad_card = soft_card(
-        ft.Column(
-            spacing=8,
-            controls=[
-                ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    controls=[
-                        ft.Text("Мультитач-тачпад", size=15, weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
-                        sens_label,
-                    ],
-                ),
-                pad_target_label,
-                touchpad_surface,
-                ft.Row(
-                    spacing=6,
-                    controls=[
-                        ft.Button(
-                            content="ЛКМ",
-                            bgcolor=BG_ELEVATED,
-                            color=TEXT_MAIN,
-                            expand=True,
-                            height=40,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                            on_click=lambda _e: on_pad_click("left", 1),
-                        ),
-                        drag_btn,
-                        ft.Button(
-                            content="СКМ",
-                            bgcolor=BG_ELEVATED,
-                            color=ACCENT_MINT,
-                            expand=True,
-                            height=40,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                            on_click=lambda _e: on_pad_click("middle", 1),
-                        ),
-                        ft.Button(
-                            content="ПКМ",
-                            bgcolor=BG_ELEVATED,
-                            color=TEXT_MAIN,
-                            expand=True,
-                            height=40,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                            on_click=lambda _e: on_pad_click("right", 1),
-                        ),
-                    ],
-                ),
-                quick_gestures_row,
-                ft.Row(
-                    spacing=6,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    controls=[
-                        ft.Icon(ft.Icons.SPEED_ROUNDED, size=18, color=TEXT_MUTED),
-                        sens_slider,
-                    ],
-                ),
-                ft.Row(
-                    spacing=8,
-                    controls=[
-                        remote_type_field,
-                        ft.Button(
-                            content="Ввод",
-                            bgcolor=ACCENT_BLUE,
-                            color=TEXT_DARK,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                            on_click=on_remote_type,
-                        ),
-                    ],
-                ),
-            ],
-        ),
-        padding=12,
-    )
-
-    # ── ПРОВОДНИК ПО ФАЙЛАМ ПК (ДЛЯ HONOR 90) ─────────────────────────────────
-
-    pc_files_col = ft.Column(spacing=8)
-
-    async def refresh_pc_files(_e=None):
-        target_ip = state["selected_ip"]
-        if not target_ip:
-            await show_status("Выберите ПК в списке устройств", ACCENT_CORAL)
-            return
-        res = await asyncio.to_thread(node.send_command, target_ip, "list_files")
-        pc_files_col.controls.clear()
-        files = res.get("files", []) if res.get("ok") else []
-        if not files:
-            pc_files_col.controls.append(
-                ft.Text("В папке Downloads/World на ПК пока нет файлов", size=12, color=TEXT_MUTED)
-            )
-        for f in files:
-            fname = f["name"]
-            fsize = format_bytes(f["size"])
-
-            async def _pull(_e, name=fname):
-                await show_status(f"Скачивание {name} с ПК...", ACCENT_BLUE)
-                saved = await asyncio.to_thread(node.pull_remote_file, target_ip, name)
-                if saved:
-                    add_feed_item("file", f"Скачан с ПК: {saved.name}", fsize, file_path=str(saved))
-                    await show_status(f"Файл {saved.name} сохранён в Загрузки", ACCENT_MINT)
-                else:
-                    await show_status("Не удалось скачать файл с ПК", ACCENT_CORAL)
-
-            pc_files_col.controls.append(
-                ft.Container(
-                    content=ft.Row(
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                        controls=[
-                            ft.Column(
-                                spacing=2,
-                                expand=True,
-                                controls=[
-                                    ft.Text(fname, size=13, color=TEXT_MAIN, overflow=ft.TextOverflow.ELLIPSIS),
-                                    ft.Text(fsize, size=11, color=TEXT_MUTED),
-                                ],
-                            ),
-                            ft.IconButton(icon=ft.Icons.DOWNLOAD_ROUNDED, icon_color=ACCENT_MINT, on_click=_pull),
-                        ],
-                    ),
-                    bgcolor=BG_ELEVATED,
-                    border_radius=10,
-                    padding=ft.Padding.symmetric(horizontal=10, vertical=6),
-                )
-            )
-        page.update()
-
-    pc_files_card = soft_card(
-        ft.Column(
-            spacing=10,
-            controls=[
-                ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    controls=[
-                        ft.Text("Файлы на ПК (Downloads/World)", size=15, weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
-                        ft.IconButton(icon=ft.Icons.REFRESH_ROUNDED, on_click=refresh_pc_files),
-                    ],
-                ),
-                pc_files_col,
-            ],
-        )
-    )
-
-    # ── СБОРКА МАКЕТА ПОД ПК И HONOR 90 ──────────────────────────────────────
-
-    if not is_android:
-        main_layout = ft.ResponsiveRow(
-            spacing=14,
-            run_spacing=14,
-            controls=[
-                ft.Column(spacing=14, col={"xs": 12, "md": 3}, controls=[peers_card, web_drop_card]),
-                ft.Column(spacing=14, col={"xs": 12, "md": 6}, controls=[feed_card]),
-                ft.Column(spacing=14, col={"xs": 12, "md": 3}, controls=[monitor_card, remote_card]),
-            ],
-        )
-    else:
-        mobile_tab_container = ft.Container(content=ft.Column(spacing=12, controls=[peers_card, feed_card]))
-
-        tab_buttons = {
-            "feed": ft.Button(content="Лента", expand=True, bgcolor=ACCENT_BLUE, color=TEXT_DARK),
-            "remote": ft.Button(content="Пульт", expand=True, bgcolor=BG_ELEVATED, color=TEXT_MAIN),
-            "touchpad": ft.Button(content="Тачпад", expand=True, bgcolor=BG_ELEVATED, color=TEXT_MAIN),
-            "pc_files": ft.Button(content="Файлы ПК", expand=True, bgcolor=BG_ELEVATED, color=TEXT_MAIN),
-        }
-
-        def switch_mobile_tab(tab_key: str):
-            if tab_key != "touchpad" and pad_cfg["dragging"]:
-                set_drag_lock(False)
-
-            state["mobile_tab"] = tab_key
-            for k, btn in tab_buttons.items():
-                is_active = (k == tab_key)
-                btn.bgcolor = ACCENT_BLUE if is_active else BG_ELEVATED
-                btn.color = TEXT_DARK if is_active else TEXT_MAIN
-
-            page.scroll = None if tab_key == "touchpad" else ft.ScrollMode.AUTO
-
-            if tab_key == "feed":
-                mobile_tab_container.content = ft.Column(spacing=12, controls=[peers_card, feed_card])
-            elif tab_key == "remote":
-                mobile_tab_container.content = ft.Column(spacing=12, controls=[monitor_card, remote_card])
-            elif tab_key == "touchpad":
-                update_pad_target_label()
-                mobile_tab_container.content = touchpad_card
-            elif tab_key == "pc_files":
-                mobile_tab_container.content = pc_files_card
-                page.run_task(refresh_pc_files)
-            page.update()
-
-        for key, button in tab_buttons.items():
-            button.on_click = lambda _e, k=key: switch_mobile_tab(k)
-
-        tab_bar = ft.Row(spacing=6, controls=list(tab_buttons.values()))
-
-        bottom_folder_btn = ft.Button(
-            content="Открыть папку (Загрузки / World)",
-            icon=ft.Icons.FOLDER_OPEN_ROUNDED,
-            bgcolor=BG_CARD,
-            color=ACCENT_MINT,
-            width=float("inf"),
-            height=46,
-            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=14)),
-            on_click=on_open_downloads,
-        )
-
-        main_layout = ft.Column(spacing=12, controls=[tab_bar, mobile_tab_container, bottom_folder_btn])
-
-    footer = ft.Row(
-        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-        wrap=True,
-        controls=[
-            status_bar,
-            ft.Text(
-                f"World v{APP_VERSION}  •  Автор: {AUTHOR_NAME}  •  Только LAN (RFC1918)",
-                size=11,
-                color=TEXT_MUTED,
-            ),
-        ],
-    )
-
-    root_content = ft.Container(
-        padding=ft.Padding.all(14),
-        content=ft.Column(spacing=12, controls=[header_card, main_layout, footer]),
-    )
-    page.add(ft.SafeArea(content=root_content, expand=True))
-
-    # ── ФОНОВЫЕ ЦИКЛЫ СОБЫТИЙ И МОНИТОРИНГА ──────────────────────────────────
-
-    async def process_network_events():
-        while True:
-            ev_type, payload = await event_queue.get()
-            if ev_type == "peers":
-                state["peers"] = payload["peers"]
-                render_peers()
-            elif ev_type == "progress":
-                progress_bar.value = max(0.0, min(1.0, payload["ratio"]))
-                progress_label.value = f"{payload['filename']} — {payload['pct']}%"
-                progress_label.color = ACCENT_BLUE
-                page.update()
-            elif ev_type == "file_received":
-                progress_bar.value = 1.0
-                fname = payload["filename"]
-                fsize = format_bytes(payload["size"])
-                progress_label.value = f"Получен: {fname} ({fsize})"
-                progress_label.color = ACCENT_MINT
-                add_feed_item("file", f"Получен от {payload['sender']}: {fname}", fsize, file_path=payload.get("path", ""))
-                await show_status(f"Получен файл: {fname}", ACCENT_MINT)
-            elif ev_type == "text_received":
-                txt = payload["text"]
-                await ft.Clipboard().set(txt)
-                add_feed_item(classify_text(txt), f"От {payload['sender']}", txt, payload_text=txt)
-                await show_status(f"Получен текст от {payload['sender']} (скопирован)", ACCENT_MINT)
-
-    async def telemetry_loop():
-        while True:
-            await asyncio.sleep(2.5)
-            if not is_android:
-                stats = get_pc_telemetry()
-                cpu_label.value = f"CPU: {stats['cpu']}%"
-                cpu_bar.value = min(1.0, stats["cpu"] / 100.0)
-                ram_label.value = f"RAM: {stats['ram']}%"
-                ram_bar.value = min(1.0, stats["ram"] / 100.0)
-                page.update()
-            elif state["mobile_tab"] == "remote" and state["selected_ip"]:
-                res = await asyncio.to_thread(node.send_command, state["selected_ip"], "telemetry")
-                if res.get("ok"):
-                    cpu_label.value = f"CPU ПК: {res.get('cpu', 0)}%"
-                    cpu_bar.value = min(1.0, res.get("cpu", 0) / 100.0)
-                    ram_label.value = f"RAM ПК: {res.get('ram', 0)}%"
-                    ram_bar.value = min(1.0, res.get("ram", 0) / 100.0)
-                    page.update()
-
-    page.run_task(process_network_events)
-    page.run_task(telemetry_loop)
-
+def is_private_lan_ip(ip_str: str) -> bool:
     try:
-        raw_macs = await ft.SharedPreferences().get(PREFS_MACS_KEY)
-        if raw_macs:
-            for mip, mmac in json.loads(raw_macs).items():
-                node.set_known_mac(mip, mmac)
-        raw_saved = await ft.SharedPreferences().get(PREFS_MANUAL_KEY)
-        if raw_saved:
-            for saved_ip in json.loads(raw_saved):
-                node.add_manual_peer(saved_ip, silent=True)
+        ip = ipaddress.ip_address(ip_str.strip())
+        return ip.version == 4 and ip.is_private and not ip.is_loopback and not ip.is_link_local
+    except ValueError:
+        return False
+
+
+def get_all_lan_ips() -> List[str]:
+    candidates: List[str] = []
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip = info[4][0]
+            if is_private_lan_ip(ip) and ip not in candidates:
+                candidates.append(ip)
     except Exception:
         pass
 
-    node.start()
-    ip_badge_text.value = f"IP: {node.local_ip}"
-    web_drop_url_text.value = f"http://{node.local_ip}:{WEB_DROP_PORT}"
-    state["peers"] = node.get_merged_peers()
-    render_peers()
-    render_feed()
+    for probe in ("192.168.1.255", "192.168.0.255", "10.255.255.255", "172.16.0.1"):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect((probe, 9))
+            ip = s.getsockname()[0]
+            s.close()
+            if is_private_lan_ip(ip) and ip not in candidates:
+                candidates.append(ip)
+        except Exception:
+            pass
+
+    if not candidates:
+        return ["127.0.0.1"]
+
+    def _priority(ip: str) -> int:
+        if ip.startswith("192.168.56.") or ip.startswith("172."):
+            return 3
+        if ip.startswith("192.168."):
+            return 0
+        if ip.startswith("10."):
+            return 1
+        return 2
+
+    candidates.sort(key=_priority)
+    return candidates
 
 
-if __name__ == "__main__":
-    ft.run(main)
+def get_local_lan_ip() -> str:
+    return get_all_lan_ips()[0]
+
+
+def get_broadcast_address(ip_str: str) -> str:
+    parts = ip_str.split(".")
+    if len(parts) == 4:
+        return f"{parts[0]}.{parts[1]}.{parts[2]}.255"
+    return "255.255.255.255"
+
+
+def format_bytes(num_bytes: int) -> str:
+    val = float(num_bytes)
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if val < 1024.0:
+            return f"{val:.1f} {unit}" if unit != "Б" else f"{int(val)} Б"
+        val /= 1024.0
+    return f"{val:.1f} ТБ"
+
+
+def resolve_download_dir(is_android: bool = False) -> Path:
+    if is_android:
+        for candidate in (
+            Path("/storage/emulated/0/Download/World"),
+            Path("/sdcard/Download/World"),
+        ):
+            try:
+                candidate.mkdir(parents=True, exist_ok=True)
+                probe = candidate / ".world_write_test"
+                probe.write_text("ok", encoding="utf-8")
+                probe.unlink(missing_ok=True)
+                return candidate
+            except Exception:
+                continue
+        fallback = Path.home() / "World_Downloads"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+    win_dl = Path.home() / "Downloads" / "World"
+    win_dl.mkdir(parents=True, exist_ok=True)
+    return win_dl
+
+
+def get_mac_from_arp(ip_str: str) -> str:
+    """Пытается определить MAC-адрес устройства по локальной ARP-таблице для Wake-on-LAN."""
+    try:
+        if os.name == "nt":
+            out = subprocess.check_output(["arp", "-a", ip_str], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+        else:
+            arp_file = Path("/proc/net/arp")
+            out = arp_file.read_text(encoding="utf-8", errors="ignore") if arp_file.exists() else ""
+        match = re.search(r"([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}", out)
+        if match:
+            mac = match.group(0).replace("-", ":").upper()
+            if mac != "FF:FF:FF:FF:FF:FF" and mac != "00:00:00:00:00:00":
+                return mac
+    except Exception:
+        pass
+    return ""
+
+
+def send_wake_on_lan(mac_address: str, broadcast_ip: str = "255.255.255.255") -> bool:
+    """Отправляет стандартный Magic Packet (6x FF + 16x MAC) по UDP 9."""
+    clean = re.sub(r"[^0-9a-fA-F]", "", mac_address or "")
+    if len(clean) != 12:
+        return False
+    try:
+        mac_bytes = bytes.fromhex(clean)
+        packet = b"\xff" * 6 + mac_bytes * 16
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.sendto(packet, (broadcast_ip, 9))
+        sock.sendto(packet, ("255.255.255.255", 9))
+        sock.close()
+        return True
+    except Exception:
+        return False
+
+
+def get_pc_telemetry() -> dict:
+    """Возвращает загрузку CPU и RAM на ПК (через psutil или стандартный Windows API)."""
+    cpu_pct = 0
+    ram_pct = 0
+    try:
+        import psutil  # type: ignore
+        cpu_pct = int(psutil.cpu_percent(interval=None))
+        ram_pct = int(psutil.virtual_memory().percent)
+        return {"cpu": cpu_pct, "ram": ram_pct}
+    except Exception:
+        pass
+
+    if os.name == "nt":
+        try:
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
+            ram_pct = int(stat.dwMemoryLoad)
+        except Exception:
+            pass
+    return {"cpu": cpu_pct, "ram": ram_pct}
+
+
+def _press_combo(user32, keys: List[int]):
+    """Нажимает и отпускает комбинацию клавиш Windows (для жестов 3 и 4 пальцами)."""
+    for vk in keys:
+        flags = 0x0001 if vk in _EXTENDED_VKS else 0
+        user32.keybd_event(vk, 0, flags, 0)
+        time.sleep(0.01)
+    time.sleep(0.02)
+    for vk in reversed(keys):
+        flags = (0x0001 if vk in _EXTENDED_VKS else 0) | 0x0002
+        user32.keybd_event(vk, 0, flags, 0)
+        time.sleep(0.01)
+
+
+def execute_windows_remote_action(action: str, data: dict) -> Tuple[bool, str]:
+    """Выполняет команды пульта, тачпада и мультитач-жестов на Windows через ctypes."""
+    if os.name != "nt":
+        return False, "Доступно только на Windows"
+
+    user32 = ctypes.windll.user32
+    VK_MAP = {
+        "vol_up": 0xAF,
+        "vol_down": 0xAE,
+        "vol_mute": 0xAD,
+        "media_play": 0xB3,
+        "media_next": 0xB0,
+        "media_prev": 0xB1,
+    }
+    GESTURE_COMBOS = {
+        "gesture_task_view": [0x5B, 0x09],            # Win + Tab
+        "gesture_desktop": [0x5B, 0x44],              # Win + D
+        "gesture_alt_tab": [0x12, 0x09],              # Alt + Tab
+        "gesture_alt_shift_tab": [0x12, 0x10, 0x09],  # Alt + Shift + Tab
+        "gesture_desk_prev": [0x5B, 0x11, 0x25],      # Win + Ctrl + Left
+        "gesture_desk_next": [0x5B, 0x11, 0x27],      # Win + Ctrl + Right
+        "gesture_notifications": [0x5B, 0x4E],        # Win + N
+        "gesture_back": [0xA6],                       # Browser Back
+        "gesture_forward": [0xA7],                    # Browser Forward
+    }
+
+    try:
+        if action in VK_MAP:
+            vk = VK_MAP[action]
+            user32.keybd_event(vk, 0, 0, 0)
+            user32.keybd_event(vk, 0, 2, 0)
+            return True, f"Команда {action} выполнена"
+
+        if action in GESTURE_COMBOS:
+            _press_combo(user32, GESTURE_COMBOS[action])
+            return True, ""
+
+        if action == "mouse_move":
+            raw_x = float(data.get("dx", 0.0))
+            raw_y = float(data.get("dy", 0.0))
+            sens = float(data.get("sens", 2.2))
+            speed = (raw_x * raw_x + raw_y * raw_y) ** 0.5
+            accel = 1.0 + min(speed / 18.0, 1.8)
+            fx = raw_x * sens * accel + _MOUSE_REM["x"]
+            fy = raw_y * sens * accel + _MOUSE_REM["y"]
+            ix = int(fx)
+            iy = int(fy)
+            _MOUSE_REM["x"] = fx - ix
+            _MOUSE_REM["y"] = fy - iy
+            if ix != 0 or iy != 0:
+                user32.mouse_event(
+                    ctypes.c_ulong(0x0001),
+                    ctypes.c_long(ix),
+                    ctypes.c_long(iy),
+                    ctypes.c_long(0),
+                    ctypes.c_size_t(0),
+                )
+            return True, ""
+
+        if action == "mouse_scroll":
+            dy = float(data.get("dy", 0.0))
+            wheel = int(dy * 5.0)
+            if wheel != 0:
+                user32.mouse_event(
+                    ctypes.c_ulong(0x0800),
+                    ctypes.c_long(0),
+                    ctypes.c_long(0),
+                    ctypes.c_long(wheel),
+                    ctypes.c_size_t(0),
+                )
+            return True, ""
+
+        if action == "mouse_hscroll":
+            dx = float(data.get("dx", 0.0))
+            hwheel = int(-dx * 5.0)
+            if hwheel != 0:
+                user32.mouse_event(
+                    ctypes.c_ulong(0x01000),
+                    ctypes.c_long(0),
+                    ctypes.c_long(0),
+                    ctypes.c_long(hwheel),
+                    ctypes.c_size_t(0),
+                )
+            return True, ""
+
+        if action == "mouse_zoom":
+            delta = int(data.get("delta", 1))
+            wheel = 120 if delta > 0 else -120
+            user32.keybd_event(0x11, 0, 0, 0)
+            try:
+                user32.mouse_event(
+                    ctypes.c_ulong(0x0800),
+                    ctypes.c_long(0),
+                    ctypes.c_long(0),
+                    ctypes.c_long(wheel),
+                    ctypes.c_size_t(0),
+                )
+            finally:
+                user32.keybd_event(0x11, 0, 0x0002, 0)
+            return True, ""
+
+        if action == "mouse_down":
+            btn = data.get("button", "left")
+            flag = 0x0008 if btn == "right" else (0x0020 if btn == "middle" else 0x0002)
+            user32.mouse_event(ctypes.c_ulong(flag), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
+            return True, ""
+
+        if action == "mouse_up":
+            btn = data.get("button", "left")
+            flag = 0x0010 if btn == "right" else (0x0040 if btn == "middle" else 0x0004)
+            user32.mouse_event(ctypes.c_ulong(flag), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
+            return True, ""
+
+        if action == "mouse_click":
+            btn = data.get("button", "left")
+            count = int(data.get("count", 1))
+            if btn == "right":
+                down_f, up_f = 0x0008, 0x0010
+            elif btn == "middle":
+                down_f, up_f = 0x0020, 0x0040
+            else:
+                down_f, up_f = 0x0002, 0x0004
+            for _ in range(max(1, min(count, 2))):
+                user32.mouse_event(ctypes.c_ulong(down_f), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
+                user32.mouse_event(ctypes.c_ulong(up_f), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
+            return True, ""
+
+        if action == "type_text":
+            text = str(data.get("text", ""))
+            for ch in text:
+                code = ord(ch)
+                user32.keybd_event(0, code, 0x0004, 0)
+                user32.keybd_event(0, code, 0x0004 | 0x0002, 0)
+            if data.get("enter"):
+                user32.keybd_event(0x0D, 0, 0, 0)
+                user32.keybd_event(0x0D, 0, 2, 0)
+            return True, "Текст введён"
+
+        if action == "lock":
+            user32.LockWorkStation()
+            return True, "Экран ПК заблокирован"
+
+        if action == "sleep":
+            ctypes.windll.powrprof.SetSuspendState(0, 1, 0)
+            return True, "ПК переводится в сон"
+
+        if action == "shutdown":
+            subprocess.Popen(["shutdown", "/s", "/t", "5"])
+            return True, "Выключение ПК через 5 сек"
+
+    except Exception as ex:
+        return False, str(ex)
+
+    return False, "Неизвестная команда"
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("Соединение разорвано до завершения передачи")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _recv_line(sock: socket.socket, max_len: int = 16384) -> str:
+    buf = bytearray()
+    while len(buf) < max_len:
+        ch = sock.recv(1)
+        if not ch:
+            break
+        if ch == b"\n":
+            return buf.decode("utf-8", errors="replace").strip()
+        buf.extend(ch)
+    return buf.decode("utf-8", errors="replace").strip()
+
+
+class WorldLanNode:
+    """Сетевой узел World v3.3.0: LAN Discovery, Fast UDP Input, File/Text TCP, Remote Control, Web Drop и LAN Cloud."""
+
+    def __init__(
+        self,
+        os_tag: str,
+        download_dir: Path,
+        on_event: Callable[[str, dict], None],
+        device_name: Optional[str] = None,
+    ):
+        self.os_tag = os_tag
+        self.download_dir = Path(download_dir)
+        self.download_dir.mkdir(parents=True, exist_ok=True)
+        self.sync_dir = self.download_dir / "LAN_Cloud"
+        self.sync_dir.mkdir(parents=True, exist_ok=True)
+
+        self.on_event = on_event
+        self.device_name = device_name or platform.node() or f"World-{os_tag}"
+        all_ips = get_all_lan_ips()
+        self._local_ips = set(all_ips)
+        self.local_ip = all_ips[0]
+
+        self._udp_input_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._udp_input_sock.setblocking(False)
+
+        self._lock = threading.Lock()
+        self.discovered_peers: Dict[str, dict] = {}
+        self.manual_peers: Dict[str, dict] = {}
+        self.known_macs: Dict[str, str] = {}
+
+        self.auto_media_gallery = False
+        self.lan_cloud_enabled = False
+        self.web_drop_enabled = (os_tag == "WIN")
+        self._cloud_seen: Dict[str, float] = {}
+
+        self._running = False
+        self._threads: List[threading.Thread] = []
+        self._web_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def emit(self, event_type: str, **payload):
+        try:
+            self.on_event(event_type, payload)
+        except Exception:
+            pass
+
+    def start(self):
+        if self._running:
+            return
+        self._running = True
+        self.refresh_local_ip()
+
+        workers = [
+            threading.Thread(target=self._udp_listener_loop, daemon=True),
+            threading.Thread(target=self._udp_broadcaster_loop, daemon=True),
+            threading.Thread(target=self._tcp_server_loop, daemon=True),
+            threading.Thread(target=self._web_drop_thread, daemon=True),
+            threading.Thread(target=self._lan_cloud_loop, daemon=True),
+        ]
+        for t in workers:
+            t.start()
+            self._threads.append(t)
+
+        self.emit("log", msg=f"Узел запущен: {self.device_name} ({self.local_ip})")
+
+    def stop(self):
+        self._running = False
+
+    def refresh_local_ip(self) -> str:
+        all_ips = get_all_lan_ips()
+        self._local_ips = set(all_ips)
+        self.local_ip = all_ips[0]
+        return self.local_ip
+
+    def scan_now(self):
+        self.refresh_local_ip()
+        threading.Thread(target=self._send_beacon, daemon=True).start()
+
+    def send_fast_input(self, target_ip: str, action: str, **kwargs):
+        """Отправляет координаты тачпада, прокрутки, зума и жестов мгновенным UDP-пакетом."""
+        if not is_private_lan_ip(target_ip):
+            return
+        payload = json.dumps({
+            "magic": "WORLD_INPUT",
+            "action": action,
+            **kwargs,
+        }).encode("utf-8")
+        try:
+            self._udp_input_sock.sendto(payload, (target_ip, DISCOVERY_PORT))
+        except Exception:
+            pass
+
+    def set_known_mac(self, ip: str, mac: str):
+        if ip and mac:
+            with self._lock:
+                self.known_macs[ip] = mac.upper()
+
+    def get_mac_for_ip(self, ip: str) -> str:
+        with self._lock:
+            if ip in self.known_macs:
+                return self.known_macs[ip]
+            peer = self.discovered_peers.get(ip) or self.manual_peers.get(ip)
+            if peer and peer.get("mac"):
+                return peer["mac"]
+        arp_mac = get_mac_from_arp(ip)
+        if arp_mac:
+            self.set_known_mac(ip, arp_mac)
+        return arp_mac
+
+    def add_manual_peer(self, ip_str: str, silent: bool = False) -> bool:
+        ip_str = ip_str.strip()
+        if not is_private_lan_ip(ip_str) or ip_str == self.local_ip:
+            return False
+        mac = get_mac_from_arp(ip_str)
+        with self._lock:
+            self.manual_peers[ip_str] = {
+                "ip": ip_str,
+                "name": f"Устройство ({ip_str})",
+                "os": "LAN",
+                "manual": True,
+                "mac": mac,
+                "last_seen": time.time(),
+            }
+        if not silent:
+            self.emit("peers", peers=self.get_merged_peers())
+            self.emit("log", msg=f"Добавлен ручной IP (LAN): {ip_str}")
+        threading.Thread(target=self._send_beacon, kwargs={"unicast_ip": ip_str}, daemon=True).start()
+        return True
+
+    def remove_manual_peer(self, ip_str: str):
+        with self._lock:
+            self.manual_peers.pop(ip_str, None)
+        self.emit("peers", peers=self.get_merged_peers())
+
+    def get_merged_peers(self) -> Dict[str, dict]:
+        now = time.time()
+        with self._lock:
+            stale = [ip for ip, info in self.discovered_peers.items() if now - info["last_seen"] > PEER_TTL_SEC]
+            for ip in stale:
+                del self.discovered_peers[ip]
+
+            merged: Dict[str, dict] = {}
+            for ip, info in self.manual_peers.items():
+                merged[ip] = dict(info)
+            for ip, info in self.discovered_peers.items():
+                was_manual = ip in merged
+                merged[ip] = dict(info)
+                merged[ip]["manual"] = was_manual
+            return merged
+
+    def _send_beacon(self, unicast_ip: Optional[str] = None):
+        all_ips = get_all_lan_ips()
+        self._local_ips = set(all_ips)
+        if all_ips and is_private_lan_ip(all_ips[0]) and self.local_ip not in all_ips:
+            self.local_ip = all_ips[0]
+
+        if unicast_ip:
+            payload = json.dumps({
+                "magic": "WORLD_DISCOVERY",
+                "name": self.device_name,
+                "os": self.os_tag,
+                "ip": self.local_ip,
+                "port": TRANSFER_PORT,
+            }).encode("utf-8")
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.settimeout(1.0)
+                sock.sendto(payload, (unicast_ip, DISCOVERY_PORT))
+                sock.close()
+            except Exception:
+                pass
+            return
+
+        for iface_ip in all_ips:
+            if not is_private_lan_ip(iface_ip):
+                continue
+            payload = json.dumps({
+                "magic": "WORLD_DISCOVERY",
+                "name": self.device_name,
+                "os": self.os_tag,
+                "ip": iface_ip,
+                "port": TRANSFER_PORT,
+            }).encode("utf-8")
+            bcast = get_broadcast_address(iface_ip)
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                sock.bind((iface_ip, 0))
+                sock.settimeout(1.0)
+                sock.sendto(payload, (bcast, DISCOVERY_PORT))
+                sock.close()
+            except Exception:
+                pass
+
+        with self._lock:
+            manual_targets = list(self.manual_peers.keys())
+        for mip in manual_targets:
+            self._send_beacon(unicast_ip=mip)
+
+    def _udp_broadcaster_loop(self):
+        while self._running:
+            self._send_beacon()
+            self.emit("peers", peers=self.get_merged_peers())
+            for _ in range(40):
+                if not self._running:
+                    break
+                time.sleep(0.1)
+
+    def _udp_listener_loop(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("0.0.0.0", DISCOVERY_PORT))
+        except Exception as ex:
+            self.emit("log", msg=f"UDP {DISCOVERY_PORT} недоступен: {ex}")
+            return
+        sock.settimeout(1.0)
+
+        while self._running:
+            try:
+                data, addr = sock.recvfrom(4096)
+                sender_ip = addr[0]
+                if not is_private_lan_ip(sender_ip) or sender_ip in self._local_ips:
+                    continue
+                msg = json.loads(data.decode("utf-8", errors="ignore"))
+                magic = msg.get("magic")
+                if magic == "WORLD_INPUT":
+                    execute_windows_remote_action(str(msg.get("action") or ""), msg)
+                    continue
+                if magic != "WORLD_DISCOVERY":
+                    continue
+
+                mac = self.get_mac_for_ip(sender_ip)
+                with self._lock:
+                    is_new = sender_ip not in self.discovered_peers
+                    self.discovered_peers[sender_ip] = {
+                        "ip": sender_ip,
+                        "name": str(msg.get("name") or sender_ip),
+                        "os": str(msg.get("os") or "LAN"),
+                        "mac": mac,
+                        "last_seen": time.time(),
+                    }
+                    if sender_ip in self.manual_peers:
+                        self.manual_peers[sender_ip]["name"] = str(msg.get("name") or sender_ip)
+                        self.manual_peers[sender_ip]["os"] = str(msg.get("os") or "LAN")
+                        if mac:
+                            self.manual_peers[sender_ip]["mac"] = mac
+
+                if is_new:
+                    self.emit("log", msg=f"Обнаружено устройство: {msg.get('name')} ({sender_ip})")
+                    threading.Thread(target=self._send_beacon, kwargs={"unicast_ip": sender_ip}, daemon=True).start()
+                self.emit("peers", peers=self.get_merged_peers())
+            except socket.timeout:
+                continue
+            except Exception:
+                continue
+        sock.close()
+
+    def _tcp_server_loop(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            srv.bind(("0.0.0.0", TRANSFER_PORT))
+            srv.listen(16)
+        except Exception as ex:
+            self.emit("log", msg=f"TCP {TRANSFER_PORT} недоступен: {ex}")
+            return
+        srv.settimeout(1.0)
+
+        while self._running:
+            try:
+                conn, addr = srv.accept()
+                threading.Thread(target=self._handle_client, args=(conn, addr[0]), daemon=True).start()
+            except socket.timeout:
+                continue
+            except Exception:
+                continue
+        srv.close()
+
+    def _resolve_target_folder(self, filename: str, is_cloud: bool = False) -> Path:
+        if is_cloud:
+            self.sync_dir.mkdir(parents=True, exist_ok=True)
+            return self.sync_dir
+
+        ext = Path(filename).suffix.lower()
+        if self.os_tag == "ANDROID" and self.auto_media_gallery and ext in {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov"}:
+            gal = Path("/storage/emulated/0/Pictures/World")
+            try:
+                gal.mkdir(parents=True, exist_ok=True)
+                return gal
+            except Exception:
+                pass
+
+        self.download_dir.mkdir(parents=True, exist_ok=True)
+        return self.download_dir
+
+    def _safe_save_path(self, folder: Path, filename: str, overwrite: bool = False) -> Path:
+        clean_name = Path(filename).name or "received_file"
+        target = folder / clean_name
+        if overwrite or not target.exists():
+            return target
+        stem = target.stem
+        suffix = target.suffix
+        counter = 1
+        while True:
+            candidate = folder / f"{stem}_{counter}{suffix}"
+            if not candidate.exists():
+                return candidate
+            counter += 1
+
+    def _handle_client(self, conn: socket.socket, sender_ip: str):
+        try:
+            if not is_private_lan_ip(sender_ip):
+                conn.close()
+                return
+
+            conn.settimeout(15.0)
+            header_line = _recv_line(conn)
+            if not header_line:
+                return
+            meta = json.loads(header_line)
+            if meta.get("proto") != "WORLD_LAN_V1":
+                return
+
+            msg_type = meta.get("type")
+            sender_name = str(meta.get("sender") or sender_ip)
+
+            if msg_type == "TEXT":
+                size = int(meta.get("size", 0))
+                if size < 0 or size > 2 * 1024 * 1024:
+                    return
+                body = _recv_exact(conn, size).decode("utf-8", errors="replace")
+                conn.sendall(b"OK\n")
+                self.emit("text_received", sender=sender_name, ip=sender_ip, text=body)
+                self.emit("log", msg=f"Текст от {sender_name} ({len(body)} симв.)")
+
+            elif msg_type == "FILE":
+                filename = str(meta.get("filename") or "file.bin")
+                size = int(meta.get("size", 0))
+                is_cloud = bool(meta.get("is_cloud", False))
+                if size < 0:
+                    return
+
+                target_folder = self._resolve_target_folder(filename, is_cloud=is_cloud)
+                save_path = self._safe_save_path(target_folder, filename, overwrite=is_cloud)
+
+                hasher = hashlib.sha256()
+                received = 0
+                last_emit = 0.0
+
+                with open(save_path, "wb") as f:
+                    while received < size:
+                        to_read = min(BUFFER_SIZE, size - received)
+                        chunk = conn.recv(to_read)
+                        if not chunk:
+                            raise ConnectionError("Файл передан не полностью")
+                        f.write(chunk)
+                        hasher.update(chunk)
+                        received += len(chunk)
+                        now = time.time()
+                        if not is_cloud and (now - last_emit > 0.12 or received == size):
+                            pct = int((received / size) * 100) if size > 0 else 100
+                            self.emit("progress", direction="recv", filename=save_path.name, pct=pct, ratio=(received / size) if size else 1.0)
+                            last_emit = now
+
+                digest = hasher.hexdigest()[:12]
+                conn.sendall(b"OK\n")
+                if is_cloud:
+                    self._cloud_seen[save_path.name] = save_path.stat().st_mtime
+                    self.emit("log", msg=f"LAN Cloud: синхронизирован {save_path.name}")
+                else:
+                    self.emit("file_received", sender=sender_name, ip=sender_ip, filename=save_path.name, path=str(save_path), size=size, sha=digest)
+                    self.emit("log", msg=f"Получен файл: {save_path.name} ({format_bytes(size)})")
+
+            elif msg_type == "CMD":
+                action = str(meta.get("action") or "")
+                if action == "telemetry":
+                    res = {"ok": True, **get_pc_telemetry()}
+                    conn.sendall((json.dumps(res) + "\n").encode("utf-8"))
+                elif action == "list_files":
+                    self.download_dir.mkdir(parents=True, exist_ok=True)
+                    items = []
+                    for p in sorted(self.download_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+                        if p.is_file() and not p.name.startswith("."):
+                            items.append({"name": p.name, "size": p.stat().st_size})
+                    conn.sendall((json.dumps({"ok": True, "files": items[:40]}) + "\n").encode("utf-8"))
+                elif action == "pull_file":
+                    req_name = Path(str(meta.get("filename") or "")).name
+                    fp = self.download_dir / req_name
+                    if not fp.is_file():
+                        conn.sendall((json.dumps({"ok": False, "error": "Файл не найден"}) + "\n").encode("utf-8"))
+                        return
+                    fsize = fp.stat().st_size
+                    conn.sendall((json.dumps({"ok": True, "filename": fp.name, "size": fsize}) + "\n").encode("utf-8"))
+                    with open(fp, "rb") as f:
+                        while True:
+                            chunk = f.read(BUFFER_SIZE)
+                            if not chunk:
+                                break
+                            conn.sendall(chunk)
+                else:
+                    ok, info = execute_windows_remote_action(action, meta)
+                    conn.sendall((json.dumps({"ok": ok, "msg": info}) + "\n").encode("utf-8"))
+                    if info:
+                        self.emit("log", msg=f"Пульт ({sender_name}): {info}")
+        except Exception as ex:
+            self.emit("log", msg=f"Ошибка входящего соединения от {sender_ip}: {ex}")
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def send_text(self, target_ip: str, text: str) -> bool:
+        if not is_private_lan_ip(target_ip):
+            return False
+        raw = text.encode("utf-8")
+        header = json.dumps({
+            "proto": "WORLD_LAN_V1",
+            "type": "TEXT",
+            "sender": self.device_name,
+            "size": len(raw),
+        }).encode("utf-8") + b"\n"
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(8.0)
+            sock.connect((target_ip, TRANSFER_PORT))
+            sock.sendall(header)
+            sock.sendall(raw)
+            ack = _recv_line(sock)
+            sock.close()
+            if ack == "OK":
+                self.emit("log", msg=f"Текст отправлен на {target_ip}")
+                return True
+        except Exception as ex:
+            self.emit("log", msg=f"Сбой отправки текста на {target_ip}: {ex}")
+        return False
+
+    def send_file(self, target_ip: str, file_path: str, is_cloud: bool = False) -> bool:
+        if not is_private_lan_ip(target_ip):
+            return False
+        path = Path(file_path)
+        if not path.is_file():
+            return False
+
+        size = path.stat().st_size
+        header = json.dumps({
+            "proto": "WORLD_LAN_V1",
+            "type": "FILE",
+            "sender": self.device_name,
+            "filename": path.name,
+            "size": size,
+            "is_cloud": is_cloud,
+        }).encode("utf-8") + b"\n"
+
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(20.0)
+            sock.connect((target_ip, TRANSFER_PORT))
+            sock.sendall(header)
+
+            sent = 0
+            last_emit = 0.0
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(BUFFER_SIZE)
+                    if not chunk:
+                        break
+                    sock.sendall(chunk)
+                    sent += len(chunk)
+                    now = time.time()
+                    if not is_cloud and (now - last_emit > 0.12 or sent == size):
+                        pct = int((sent / size) * 100) if size > 0 else 100
+                        self.emit("progress", direction="send", filename=path.name, pct=pct, ratio=(sent / size) if size else 1.0)
+                        last_emit = now
+
+            ack = _recv_line(sock)
+            sock.close()
+            if ack == "OK":
+                if not is_cloud:
+                    self.emit("log", msg=f"Отправлен файл: {path.name} ({format_bytes(size)}) -> {target_ip}")
+                return True
+        except Exception as ex:
+            if not is_cloud:
+                self.emit("log", msg=f"Сбой отправки {path.name}: {ex}")
+        return False
+
+    def send_command(self, target_ip: str, action: str, **kwargs) -> dict:
+        if not is_private_lan_ip(target_ip):
+            return {"ok": False, "error": "Некорректный IP"}
+        payload = {"proto": "WORLD_LAN_V1", "type": "CMD", "sender": self.device_name, "action": action, **kwargs}
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(3.0)
+            sock.connect((target_ip, TRANSFER_PORT))
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            resp = _recv_line(sock)
+            sock.close()
+            return json.loads(resp) if resp else {"ok": False}
+        except Exception as ex:
+            return {"ok": False, "error": str(ex)}
+
+    def pull_remote_file(self, target_ip: str, filename: str) -> Optional[Path]:
+        if not is_private_lan_ip(target_ip):
+            return None
+        payload = {"proto": "WORLD_LAN_V1", "type": "CMD", "sender": self.device_name, "action": "pull_file", "filename": filename}
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(20.0)
+            sock.connect((target_ip, TRANSFER_PORT))
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            resp_line = _recv_line(sock)
+            meta = json.loads(resp_line)
+            if not meta.get("ok"):
+                sock.close()
+                return None
+            size = int(meta.get("size", 0))
+            save_path = self._safe_save_path(self.download_dir, filename)
+            received = 0
+            last_emit = 0.0
+            with open(save_path, "wb") as f:
+                while received < size:
+                    chunk = sock.recv(min(BUFFER_SIZE, size - received))
+                    if not chunk:
+                        raise ConnectionError("Обрыв при скачивании с ПК")
+                    f.write(chunk)
+                    received += len(chunk)
+                    now = time.time()
+                    if now - last_emit > 0.12 or received == size:
+                        pct = int((received / size) * 100) if size > 0 else 100
+                        self.emit("progress", direction="recv", filename=save_path.name, pct=pct, ratio=(received / size) if size else 1.0)
+                        last_emit = now
+            sock.close()
+            self.emit("log", msg=f"Скачан с ПК: {save_path.name} ({format_bytes(size)})")
+            return save_path
+        except Exception as ex:
+            self.emit("log", msg=f"Ошибка скачивания {filename}: {ex}")
+            return None
+
+    def _lan_cloud_loop(self):
+        while self._running:
+            time.sleep(3.0)
+            if not self.lan_cloud_enabled:
+                continue
+            peers = self.get_merged_peers()
+            if not peers:
+                continue
+            self.sync_dir.mkdir(parents=True, exist_ok=True)
+            for fp in self.sync_dir.iterdir():
+                if not fp.is_file() or fp.name.startswith("."):
+                    continue
+                mtime = fp.stat().st_mtime
+                if self._cloud_seen.get(fp.name) == mtime:
+                    continue
+                self._cloud_seen[fp.name] = mtime
+                for pip in peers.keys():
+                    self.send_file(pip, str(fp), is_cloud=True)
+
+    def _web_drop_thread(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._web_loop = loop
+        try:
+            loop.run_until_complete(self._run_web_drop_server())
+        except Exception:
+            pass
+
+    async def _run_web_drop_server(self):
+        server = await asyncio.start_server(self._handle_http_client, "0.0.0.0", WEB_DROP_PORT)
+        async with server:
+            while self._running:
+                await asyncio.sleep(0.5)
+
+    async def _handle_http_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            peer = writer.get_extra_info("peername")
+            client_ip = peer[0] if peer else ""
+            if not is_private_lan_ip(client_ip) or not self.web_drop_enabled:
+                writer.close()
+                return
+
+            request_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            if not request_line:
+                writer.close()
+                return
+            parts = request_line.decode("utf-8", errors="ignore").split()
+            if len(parts) < 2:
+                writer.close()
+                return
+            method, raw_path = parts[0], parts[1]
+
+            headers: Dict[str, str] = {}
+            while True:
+                line = await reader.readline()
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+                if b":" in line:
+                    k, v = line.decode("utf-8", errors="ignore").split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+
+            if method == "GET" and raw_path.startswith("/dl/"):
+                fname = urllib.parse.unquote(raw_path[4:])
+                fp = self.download_dir / Path(fname).name
+                if fp.is_file():
+                    size = fp.stat().st_size
+                    resp_head = (
+                        f"HTTP/1.1 200 OK\r\n"
+                        f"Content-Type: application/octet-stream\r\n"
+                        f"Content-Disposition: attachment; filename=\"{urllib.parse.quote(fp.name)}\"\r\n"
+                        f"Content-Length: {size}\r\nConnection: close\r\n\r\n"
+                    ).encode("utf-8")
+                    writer.write(resp_head)
+                    await writer.drain()
+                    with open(fp, "rb") as f:
+                        while True:
+                            chunk = f.read(BUFFER_SIZE)
+                            if not chunk:
+                                break
+                            writer.write(chunk)
+                            await writer.drain()
+                else:
+                    writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                writer.close()
+                return
+
+            if method == "POST" and raw_path == "/upload":
+                content_len = int(headers.get("content-length", "0"))
+                ctype = headers.get("content-type", "")
+                if "boundary=" in ctype and 0 < content_len <= 500 * 1024 * 1024:
+                    boundary = ctype.split("boundary=", 1)[1].strip().encode("utf-8")
+                    body = await reader.readexactly(content_len)
+                    marker = b"--" + boundary
+                    for part in body.split(marker):
+                        if b"filename=\"" in part and b"\r\n\r\n" in part:
+                            p_head, p_data = part.split(b"\r\n\r\n", 1)
+                            if p_data.endswith(b"\r\n"):
+                                p_data = p_data[:-2]
+                            m = re.search(rb'filename="([^"]+)"', p_head)
+                            if m:
+                                up_name = Path(m.group(1).decode("utf-8", errors="replace")).name
+                                if up_name:
+                                    save_p = self._safe_save_path(self.download_dir, up_name)
+                                    save_p.write_bytes(p_data)
+                                    self.emit("file_received", sender=f"WebDrop ({client_ip})", ip=client_ip, filename=save_p.name, path=str(save_p), size=len(p_data), sha="WEBDROP")
+                                    self.emit("log", msg=f"Web Drop: получен {save_p.name} от {client_ip}")
+                writer.write(b"HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+                writer.close()
+                return
+
+            files_html = ""
+            for p in sorted(self.download_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+                if p.is_file() and not p.name.startswith("."):
+                    safe_n = html.escape(p.name)
+                    url_n = urllib.parse.quote(p.name)
+                    files_html += f'<li><a href="/dl/{url_n}">{safe_n}</a> <span>({format_bytes(p.stat().st_size)})</span></li>'
+
+            page_html = f"""<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>World Web Drop — {html.escape(self.device_name)}</title>
+<style>
+body{{background:#11141B;color:#F1F5F9;font-family:system-ui,sans-serif;max-width:560px;margin:24px auto;padding:0 16px}}
+.card{{background:#1A1F2B;border:1px solid #283042;border-radius:16px;padding:18px;margin-bottom:16px}}
+h2{{margin:0 0 8px;color:#7DD3FC}} p{{color:#94A3B8;font-size:14px}}
+input[type=file]{{width:100%;margin:12px 0;color:#F1F5F9}}
+button{{background:#6EE7B7;color:#0F172A;border:none;border-radius:12px;padding:12px 18px;font-weight:700;width:100%;font-size:15px;cursor:pointer}}
+ul{{list-style:none;padding:0;margin:0}} li{{padding:10px 0;border-bottom:1px solid #283042;display:flex;justify-content:space-between}}
+a{{color:#7DD3FC;text-decoration:none;word-break:break-all}} span{{color:#94A3B8;font-size:12px;margin-left:8px;white-space:nowrap}}
+</style></head><body>
+<div class="card"><h2>World Web Drop</h2><p>Устройство: {html.escape(self.device_name)} ({self.local_ip}) • Только LAN</p>
+<form method="post" action="/upload" enctype="multipart/form-data">
+<input type="file" name="file" multiple required><button type="submit">Отправить файлы на {html.escape(self.device_name)}</button>
+</form></div>
+<div class="card"><h2>Доступные файлы</h2><ul>{files_html or '<li><span style="color:#94A3B8">Папка пока пуста</span></li>'}</ul></div>
+</body></html>""".encode("utf-8")
+
+            resp = (
+                f"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                f"Content-Length: {len(page_html)}\r\nConnection: close\r\n\r\n"
+            ).encode("utf-8") + page_html
+            writer.write(resp)
+            await writer.drain()
+            writer.close()
+        except Exception:
+            try:
+                writer.close()
+            except Exception:
+                pass

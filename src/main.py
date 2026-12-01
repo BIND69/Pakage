@@ -1,5 +1,5 @@
 """
-World v3.2.2 — Единое кроссплатформенное приложение на Python (Flet 1.x)
+World v3.3.0 — Единое кроссплатформенное приложение на Python (Flet 1.x)
 Автор и издатель: Tural
 Один исходный код для Windows (.exe) и Android (.apk).
 """
@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 import flet as ft
@@ -30,7 +31,7 @@ from core.lan_engine import (
 )
 
 AUTHOR_NAME = "Tural"
-APP_VERSION = "3.2.2"
+APP_VERSION = "3.3.0"
 PREFS_MANUAL_KEY = "world_manual_ips_v3"
 PREFS_MACS_KEY = "world_saved_macs_v3"
 
@@ -277,7 +278,7 @@ async def main(page: ft.Page):
         sel = state["selected_ip"]
         info = state["peers"].get(sel)
         if sel and info:
-            pad_target_label.value = f"Управление ПК: {info.get('name', sel)} ({sel})"
+            pad_target_label.value = f"ПК: {info.get('name', sel)} ({sel})"
             pad_target_label.color = ACCENT_MINT
         else:
             pad_target_label.value = "ПК не выбран — выберите во вкладке Лента"
@@ -863,9 +864,23 @@ async def main(page: ft.Page):
         )
     )
 
-    # ── БЕСПРОВОДНОЙ ТАЧПАД И КЛАВИАТУРА (ДЛЯ HONOR 90) ──────────────────────
+    # ── МУЛЬТИТАЧ-ТАЧПАД И КЛАВИАТУРА (ДЛЯ HONOR 90) ─────────────────────────
 
-    pad_cfg = {"sens": 2.2, "pad_pos": None, "scroll_pos": None}
+    pad_cfg = {
+        "sens": 2.2,
+        "dragging": False,
+        "max_pointers": 0,
+        "prev_pointers": 0,
+        "start_ts": 0.0,
+        "last_pt": None,
+        "total_dx": 0.0,
+        "total_dy": 0.0,
+        "travel": 0.0,
+        "last_scale": 1.0,
+        "zoom_acc": 0.0,
+        "zooming": False,
+        "swipe_fired": False,
+    }
 
     remote_type_field = ft.TextField(
         hint_text="Ввод текста в активное окно ПК...",
@@ -873,6 +888,7 @@ async def main(page: ft.Page):
         bgcolor=BG_ELEVATED,
         border_color=BORDER_SUBTLE,
         border_radius=10,
+        content_padding=ft.Padding.symmetric(horizontal=10, vertical=8),
         expand=True,
     )
 
@@ -886,70 +902,41 @@ async def main(page: ft.Page):
 
     remote_type_field.on_submit = on_remote_type
 
-    def _get_pos(e):
-        pos = getattr(e, "local_position", None)
-        if pos is not None:
-            return float(getattr(pos, "x", 0.0) or 0.0), float(getattr(pos, "y", 0.0) or 0.0)
-        lx = getattr(e, "local_x", None)
-        ly = getattr(e, "local_y", None)
-        if lx is not None and ly is not None:
-            return float(lx), float(ly)
+    def _get_focal_point(e):
+        for attr in ("local_focal_point", "focal_point", "local_position"):
+            pt = getattr(e, attr, None)
+            if pt is not None:
+                return float(getattr(pt, "x", 0.0) or 0.0), float(getattr(pt, "y", 0.0) or 0.0)
+        fx = getattr(e, "local_focal_point_x", getattr(e, "focal_point_x", None))
+        fy = getattr(e, "local_focal_point_y", getattr(e, "focal_point_y", None))
+        if fx is not None and fy is not None:
+            return float(fx), float(fy)
         return None
 
-    def _extract_delta(e: ft.DragUpdateEvent, pos_key: str):
-        local_delta = getattr(e, "local_delta", None)
-        if local_delta is not None:
-            dx = float(getattr(local_delta, "x", 0.0) or 0.0)
-            dy = float(getattr(local_delta, "y", 0.0) or 0.0)
+    def _get_focal_delta(e, prev_pt):
+        d = getattr(e, "focal_point_delta", None)
+        if d is not None:
+            dx = float(getattr(d, "x", 0.0) or 0.0)
+            dy = float(getattr(d, "y", 0.0) or 0.0)
             if dx != 0.0 or dy != 0.0:
                 return dx, dy
-
-        global_delta = getattr(e, "global_delta", None)
-        if global_delta is not None:
-            dx = float(getattr(global_delta, "x", 0.0) or 0.0)
-            dy = float(getattr(global_delta, "y", 0.0) or 0.0)
-            if dx != 0.0 or dy != 0.0:
-                return dx, dy
-
-        dx = float(getattr(e, "delta_x", 0.0) or 0.0)
-        dy = float(getattr(e, "delta_y", 0.0) or 0.0)
-        if dx != 0.0 or dy != 0.0:
-            return dx, dy
-
-        cur = _get_pos(e)
-        prev = pad_cfg[pos_key]
-        pad_cfg[pos_key] = cur
-        if cur is not None and prev is not None:
-            return cur[0] - prev[0], cur[1] - prev[1]
+        dx = getattr(e, "focal_point_delta_x", None)
+        dy = getattr(e, "focal_point_delta_y", None)
+        if dx is not None and dy is not None and (dx != 0.0 or dy != 0.0):
+            return float(dx), float(dy)
+        cur = _get_focal_point(e)
+        if cur is not None and prev_pt is not None:
+            return cur[0] - prev_pt[0], cur[1] - prev_pt[1]
         return 0.0, 0.0
 
-    def on_pad_pan_start(e):
-        pad_cfg["pad_pos"] = _get_pos(e)
-
-    def on_pad_pan_end(_e):
-        pad_cfg["pad_pos"] = None
-
-    def on_pad_pan_update(e: ft.DragUpdateEvent):
+    def send_gesture(action: str, label: str = ""):
         target_ip = state["selected_ip"]
         if not target_ip:
+            page.run_task(show_status, "Сначала выберите ПК во вкладке Лента", ACCENT_CORAL)
             return
-        dx, dy = _extract_delta(e, "pad_pos")
-        if dx != 0.0 or dy != 0.0:
-            node.send_fast_input(target_ip, "mouse_move", dx=dx, dy=dy, sens=pad_cfg["sens"])
-
-    def on_scroll_pan_start(e):
-        pad_cfg["scroll_pos"] = _get_pos(e)
-
-    def on_scroll_pan_end(_e):
-        pad_cfg["scroll_pos"] = None
-
-    def on_scroll_pan_update(e: ft.DragUpdateEvent):
-        target_ip = state["selected_ip"]
-        if not target_ip:
-            return
-        _, dy = _extract_delta(e, "scroll_pos")
-        if dy != 0.0:
-            node.send_fast_input(target_ip, "mouse_scroll", dy=dy)
+        node.send_fast_input(target_ip, action)
+        if label:
+            page.run_task(show_status, label, ACCENT_BLUE, 1.4)
 
     def on_pad_click(button: str = "left", count: int = 1):
         target_ip = state["selected_ip"]
@@ -958,16 +945,160 @@ async def main(page: ft.Page):
             return
         node.send_fast_input(target_ip, "mouse_click", button=button, count=count)
 
+    drag_btn = ft.Button(
+        content="Зажать",
+        bgcolor=BG_ELEVATED,
+        color=TEXT_MAIN,
+        expand=True,
+        height=40,
+        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+    )
+
+    def set_drag_lock(enabled: bool):
+        target_ip = state["selected_ip"]
+        if enabled and not target_ip:
+            page.run_task(show_status, "Сначала выберите ПК во вкладке Лента", ACCENT_CORAL)
+            return
+        if pad_cfg["dragging"] == enabled:
+            return
+        pad_cfg["dragging"] = enabled
+        drag_btn.bgcolor = ACCENT_AMBER if enabled else BG_ELEVATED
+        drag_btn.color = TEXT_DARK if enabled else TEXT_MAIN
+        drag_btn.content = "Отпуст." if enabled else "Зажать"
+        if target_ip:
+            node.send_fast_input(target_ip, "mouse_down" if enabled else "mouse_up", button="left")
+        page.update()
+
+    drag_btn.on_click = lambda _e: set_drag_lock(not pad_cfg["dragging"])
+
+    def on_pad_single_tap(_e):
+        if pad_cfg["dragging"]:
+            set_drag_lock(False)
+            return
+        on_pad_click("left", 1)
+
+    def on_pad_scale_start(e):
+        pcount = int(getattr(e, "pointer_count", 1) or 1)
+        pad_cfg["max_pointers"] = pcount
+        pad_cfg["prev_pointers"] = pcount
+        pad_cfg["start_ts"] = time.monotonic()
+        pad_cfg["last_pt"] = _get_focal_point(e)
+        pad_cfg["total_dx"] = 0.0
+        pad_cfg["total_dy"] = 0.0
+        pad_cfg["travel"] = 0.0
+        pad_cfg["last_scale"] = 1.0
+        pad_cfg["zoom_acc"] = 0.0
+        pad_cfg["zooming"] = False
+        pad_cfg["swipe_fired"] = False
+
+    def on_pad_scale_update(e):
+        target_ip = state["selected_ip"]
+        if not target_ip:
+            return
+        pcount = int(getattr(e, "pointer_count", 1) or 1)
+        cur_pt = _get_focal_point(e)
+        cur_scale = float(getattr(e, "scale", 1.0) or 1.0)
+
+        if pcount > pad_cfg["max_pointers"]:
+            pad_cfg["max_pointers"] = pcount
+
+        if pcount != pad_cfg["prev_pointers"]:
+            pad_cfg["prev_pointers"] = pcount
+            pad_cfg["last_pt"] = cur_pt
+            pad_cfg["last_scale"] = cur_scale
+            return
+
+        dx, dy = _get_focal_delta(e, pad_cfg["last_pt"])
+        pad_cfg["last_pt"] = cur_pt
+        pad_cfg["total_dx"] += dx
+        pad_cfg["total_dy"] += dy
+        pad_cfg["travel"] += (dx * dx + dy * dy) ** 0.5
+
+        max_p = pad_cfg["max_pointers"]
+
+        if max_p == 1:
+            if dx != 0.0 or dy != 0.0:
+                node.send_fast_input(target_ip, "mouse_move", dx=dx, dy=dy, sens=pad_cfg["sens"])
+            return
+
+        if max_p == 2 and pcount == 2:
+            scale_diff = cur_scale - pad_cfg["last_scale"]
+            pad_cfg["last_scale"] = cur_scale
+            if abs(cur_scale - 1.0) > 0.14:
+                pad_cfg["zooming"] = True
+
+            if pad_cfg["zooming"]:
+                pad_cfg["zoom_acc"] += scale_diff
+                if abs(pad_cfg["zoom_acc"]) >= 0.07:
+                    step = 1 if pad_cfg["zoom_acc"] > 0 else -1
+                    pad_cfg["zoom_acc"] = 0.0
+                    node.send_fast_input(target_ip, "mouse_zoom", delta=step)
+            elif pad_cfg["travel"] > 4.0:
+                if abs(dy) >= abs(dx) and abs(dy) > 0.4:
+                    node.send_fast_input(target_ip, "mouse_scroll", dy=dy)
+                elif abs(dx) > 0.4:
+                    node.send_fast_input(target_ip, "mouse_hscroll", dx=dx)
+            return
+
+        if max_p == 3 and pcount == 3 and not pad_cfg["swipe_fired"]:
+            if abs(pad_cfg["total_dy"]) >= 55.0 and abs(pad_cfg["total_dy"]) > abs(pad_cfg["total_dx"]):
+                pad_cfg["swipe_fired"] = True
+                if pad_cfg["total_dy"] < 0:
+                    send_gesture("gesture_task_view", "Обзор окон (Win + Tab)")
+                else:
+                    send_gesture("gesture_desktop", "Рабочий стол (Win + D)")
+            elif abs(pad_cfg["total_dx"]) >= 55.0:
+                pad_cfg["swipe_fired"] = True
+                if pad_cfg["total_dx"] > 0:
+                    send_gesture("gesture_alt_tab", "Следующее окно (Alt + Tab)")
+                else:
+                    send_gesture("gesture_alt_shift_tab", "Предыдущее окно")
+            return
+
+        if max_p >= 4 and pcount >= 4 and not pad_cfg["swipe_fired"]:
+            if abs(pad_cfg["total_dx"]) >= 55.0 and abs(pad_cfg["total_dx"]) > abs(pad_cfg["total_dy"]):
+                pad_cfg["swipe_fired"] = True
+                if pad_cfg["total_dx"] > 0:
+                    send_gesture("gesture_desk_prev", "Предыдущий рабочий стол")
+                else:
+                    send_gesture("gesture_desk_next", "Следующий рабочий стол")
+            elif abs(pad_cfg["total_dy"]) >= 55.0:
+                pad_cfg["swipe_fired"] = True
+                if pad_cfg["total_dy"] < 0:
+                    send_gesture("gesture_task_view", "Обзор окон (Win + Tab)")
+                else:
+                    send_gesture("gesture_desktop", "Рабочий стол (Win + D)")
+
+    def on_pad_scale_end(_e):
+        target_ip = state["selected_ip"]
+        elapsed = time.monotonic() - pad_cfg["start_ts"]
+        if (
+            target_ip
+            and not pad_cfg["swipe_fired"]
+            and not pad_cfg["zooming"]
+            and elapsed < 0.35
+            and pad_cfg["travel"] < 16.0
+        ):
+            if pad_cfg["max_pointers"] == 2:
+                node.send_fast_input(target_ip, "mouse_click", button="right", count=1)
+            elif pad_cfg["max_pointers"] == 3:
+                node.send_fast_input(target_ip, "mouse_click", button="middle", count=1)
+            elif pad_cfg["max_pointers"] >= 4:
+                send_gesture("gesture_notifications", "Центр уведомлений")
+
+        pad_cfg["last_pt"] = None
+        pad_cfg["max_pointers"] = 0
+        pad_cfg["prev_pointers"] = 0
+
     touchpad_surface = ft.GestureDetector(
         drag_interval=16,
-        on_pan_start=on_pad_pan_start,
-        on_pan_update=on_pad_pan_update,
-        on_pan_end=on_pad_pan_end,
-        on_tap=lambda _e: on_pad_click("left", 1),
+        on_scale_start=on_pad_scale_start,
+        on_scale_update=on_pad_scale_update,
+        on_scale_end=on_pad_scale_end,
+        on_tap=on_pad_single_tap,
         on_double_tap=lambda _e: on_pad_click("left", 2),
-        expand=True,
         content=ft.Container(
-            height=290,
+            height=225,
             bgcolor=BG_ELEVATED,
             border=ft.Border.all(1, ACCENT_BLUE),
             border_radius=14,
@@ -975,39 +1106,42 @@ async def main(page: ft.Page):
             content=ft.Column(
                 alignment=ft.MainAxisAlignment.CENTER,
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                spacing=6,
+                spacing=4,
                 controls=[
-                    ft.Icon(ft.Icons.TOUCH_APP_ROUNDED, size=38, color=ACCENT_BLUE),
-                    ft.Text("Сенсорная панель курсора", size=13, weight=ft.FontWeight.W_600, color=TEXT_MAIN),
-                    ft.Text("Тап — ЛКМ  •  Двойной тап — Открыть", size=11, color=TEXT_MUTED),
+                    ft.Icon(ft.Icons.TOUCH_APP_ROUNDED, size=34, color=ACCENT_BLUE),
+                    ft.Text("1п — курсор • тап ЛКМ • 2x открыть", size=11, color=TEXT_MAIN),
+                    ft.Text("2п — скролл • щипок зум • тап ПКМ", size=11, color=TEXT_MUTED),
+                    ft.Text("3п — окна / стол / тап СКМ • 4п — столы", size=11, color=TEXT_MUTED),
                 ],
             ),
         ),
     )
 
-    scroll_strip = ft.GestureDetector(
-        drag_interval=20,
-        on_pan_start=on_scroll_pan_start,
-        on_pan_update=on_scroll_pan_update,
-        on_pan_end=on_scroll_pan_end,
-        content=ft.Container(
-            width=46,
-            height=290,
+    def quick_gesture_chip(icon_val, tooltip_txt: str, action: str, toast: str):
+        return ft.Container(
+            content=ft.Icon(icon_val, size=18, color=ACCENT_BLUE),
             bgcolor=BG_ELEVATED,
             border=ft.Border.all(1, BORDER_SUBTLE),
-            border_radius=14,
+            border_radius=10,
+            height=36,
+            expand=True,
             alignment=ft.Alignment(0, 0),
-            content=ft.Column(
-                alignment=ft.MainAxisAlignment.CENTER,
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                spacing=8,
-                controls=[
-                    ft.Icon(ft.Icons.KEYBOARD_ARROW_UP_ROUNDED, size=20, color=TEXT_MUTED),
-                    ft.Icon(ft.Icons.SWAP_VERT_ROUNDED, size=20, color=ACCENT_MINT),
-                    ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED, size=20, color=TEXT_MUTED),
-                ],
-            ),
-        ),
+            tooltip=tooltip_txt,
+            ink=True,
+            on_click=lambda _e: send_gesture(action, toast),
+        )
+
+    quick_gestures_row = ft.Row(
+        spacing=6,
+        controls=[
+            quick_gesture_chip(ft.Icons.ARROW_BACK_ROUNDED, "Назад", "gesture_back", "Назад"),
+            quick_gesture_chip(ft.Icons.ARROW_FORWARD_ROUNDED, "Вперёд", "gesture_forward", "Вперёд"),
+            quick_gesture_chip(ft.Icons.VIEW_CAROUSEL_ROUNDED, "Обзор окон (Win+Tab)", "gesture_task_view", "Обзор окон"),
+            quick_gesture_chip(ft.Icons.SWAP_HORIZ_ROUNDED, "Переключить окно (Alt+Tab)", "gesture_alt_tab", "Alt + Tab"),
+            quick_gesture_chip(ft.Icons.DESKTOP_WINDOWS_ROUNDED, "Рабочий стол (Win+D)", "gesture_desktop", "Рабочий стол"),
+            quick_gesture_chip(ft.Icons.CHEVRON_LEFT_ROUNDED, "Пред. рабочий стол", "gesture_desk_prev", "Стол ←"),
+            quick_gesture_chip(ft.Icons.CHEVRON_RIGHT_ROUNDED, "След. рабочий стол", "gesture_desk_next", "Стол →"),
+        ],
     )
 
     sens_label = ft.Text("Скорость: 2.2x", size=11, color=TEXT_MUTED)
@@ -1029,40 +1163,51 @@ async def main(page: ft.Page):
 
     touchpad_card = soft_card(
         ft.Column(
-            spacing=10,
+            spacing=8,
             controls=[
                 ft.Row(
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     controls=[
-                        ft.Text("Беспроводной тачпад", size=15, weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
+                        ft.Text("Мультитач-тачпад", size=15, weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
                         sens_label,
                     ],
                 ),
                 pad_target_label,
-                ft.Row(spacing=8, controls=[touchpad_surface, scroll_strip]),
+                touchpad_surface,
                 ft.Row(
-                    spacing=8,
+                    spacing=6,
                     controls=[
                         ft.Button(
                             content="ЛКМ",
                             bgcolor=BG_ELEVATED,
                             color=TEXT_MAIN,
                             expand=True,
-                            height=44,
+                            height=40,
                             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
                             on_click=lambda _e: on_pad_click("left", 1),
+                        ),
+                        drag_btn,
+                        ft.Button(
+                            content="СКМ",
+                            bgcolor=BG_ELEVATED,
+                            color=ACCENT_MINT,
+                            expand=True,
+                            height=40,
+                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+                            on_click=lambda _e: on_pad_click("middle", 1),
                         ),
                         ft.Button(
                             content="ПКМ",
                             bgcolor=BG_ELEVATED,
                             color=TEXT_MAIN,
                             expand=True,
-                            height=44,
+                            height=40,
                             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
                             on_click=lambda _e: on_pad_click("right", 1),
                         ),
                     ],
                 ),
+                quick_gestures_row,
                 ft.Row(
                     spacing=6,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -1085,7 +1230,8 @@ async def main(page: ft.Page):
                     ],
                 ),
             ],
-        )
+        ),
+        padding=12,
     )
 
     # ── ПРОВОДНИК ПО ФАЙЛАМ ПК (ДЛЯ HONOR 90) ─────────────────────────────────
@@ -1179,6 +1325,9 @@ async def main(page: ft.Page):
         }
 
         def switch_mobile_tab(tab_key: str):
+            if tab_key != "touchpad" and pad_cfg["dragging"]:
+                set_drag_lock(False)
+
             state["mobile_tab"] = tab_key
             for k, btn in tab_buttons.items():
                 is_active = (k == tab_key)

@@ -1,5 +1,5 @@
 """
-World v3.2.1 — Единое кроссплатформенное приложение на Python (Flet 1.x)
+World v3.2.2 — Единое кроссплатформенное приложение на Python (Flet 1.x)
 Автор и издатель: Tural
 Один исходный код для Windows (.exe) и Android (.apk).
 """
@@ -10,7 +10,6 @@ import json
 import os
 import re
 import sys
-import time
 from pathlib import Path
 
 import flet as ft
@@ -31,7 +30,7 @@ from core.lan_engine import (
 )
 
 AUTHOR_NAME = "Tural"
-APP_VERSION = "3.2.1"
+APP_VERSION = "3.2.2"
 PREFS_MANUAL_KEY = "world_manual_ips_v3"
 PREFS_MACS_KEY = "world_saved_macs_v3"
 
@@ -154,9 +153,6 @@ async def main(page: ft.Page):
         "logs": [],
         "feed": [],
         "mobile_tab": "feed",
-        "pad_dx": 0.0,
-        "pad_dy": 0.0,
-        "pad_last_send": 0.0,
     }
 
     # ── СТАТУС-БАННЕР ────────────────────────────────────────────────────────
@@ -275,6 +271,17 @@ async def main(page: ft.Page):
 
     peers_count_text = ft.Text("0", size=12, weight=ft.FontWeight.BOLD, color=ACCENT_BLUE)
     peers_list_col = ft.Column(spacing=8)
+    pad_target_label = ft.Text("ПК не выбран — выберите во вкладке Лента", size=11, color=ACCENT_CORAL)
+
+    def update_pad_target_label():
+        sel = state["selected_ip"]
+        info = state["peers"].get(sel)
+        if sel and info:
+            pad_target_label.value = f"Управление ПК: {info.get('name', sel)} ({sel})"
+            pad_target_label.color = ACCENT_MINT
+        else:
+            pad_target_label.value = "ПК не выбран — выберите во вкладке Лента"
+            pad_target_label.color = ACCENT_CORAL
 
     async def save_prefs():
         try:
@@ -302,6 +309,7 @@ async def main(page: ft.Page):
 
         if not peers:
             state["selected_ip"] = ""
+            update_pad_target_label()
             peers_list_col.controls.append(
                 ft.Container(
                     content=ft.Text(
@@ -321,6 +329,8 @@ async def main(page: ft.Page):
 
         if state["selected_ip"] not in peers:
             state["selected_ip"] = next(iter(peers.keys()))
+
+        update_pad_target_label()
 
         for ip, info in peers.items():
             is_selected = ip == state["selected_ip"]
@@ -855,6 +865,8 @@ async def main(page: ft.Page):
 
     # ── БЕСПРОВОДНОЙ ТАЧПАД И КЛАВИАТУРА (ДЛЯ HONOR 90) ──────────────────────
 
+    pad_cfg = {"sens": 2.2, "pad_pos": None, "scroll_pos": None}
+
     remote_type_field = ft.TextField(
         hint_text="Ввод текста в активное окно ПК...",
         text_size=13,
@@ -874,39 +886,88 @@ async def main(page: ft.Page):
 
     remote_type_field.on_submit = on_remote_type
 
+    def _get_pos(e):
+        pos = getattr(e, "local_position", None)
+        if pos is not None:
+            return float(getattr(pos, "x", 0.0) or 0.0), float(getattr(pos, "y", 0.0) or 0.0)
+        lx = getattr(e, "local_x", None)
+        ly = getattr(e, "local_y", None)
+        if lx is not None and ly is not None:
+            return float(lx), float(ly)
+        return None
+
+    def _extract_delta(e: ft.DragUpdateEvent, pos_key: str):
+        local_delta = getattr(e, "local_delta", None)
+        if local_delta is not None:
+            dx = float(getattr(local_delta, "x", 0.0) or 0.0)
+            dy = float(getattr(local_delta, "y", 0.0) or 0.0)
+            if dx != 0.0 or dy != 0.0:
+                return dx, dy
+
+        global_delta = getattr(e, "global_delta", None)
+        if global_delta is not None:
+            dx = float(getattr(global_delta, "x", 0.0) or 0.0)
+            dy = float(getattr(global_delta, "y", 0.0) or 0.0)
+            if dx != 0.0 or dy != 0.0:
+                return dx, dy
+
+        dx = float(getattr(e, "delta_x", 0.0) or 0.0)
+        dy = float(getattr(e, "delta_y", 0.0) or 0.0)
+        if dx != 0.0 or dy != 0.0:
+            return dx, dy
+
+        cur = _get_pos(e)
+        prev = pad_cfg[pos_key]
+        pad_cfg[pos_key] = cur
+        if cur is not None and prev is not None:
+            return cur[0] - prev[0], cur[1] - prev[1]
+        return 0.0, 0.0
+
+    def on_pad_pan_start(e):
+        pad_cfg["pad_pos"] = _get_pos(e)
+
+    def on_pad_pan_end(_e):
+        pad_cfg["pad_pos"] = None
+
     def on_pad_pan_update(e: ft.DragUpdateEvent):
         target_ip = state["selected_ip"]
         if not target_ip:
             return
-        dx = float(getattr(e, "delta_x", 0.0) or 0.0)
-        dy = float(getattr(e, "delta_y", 0.0) or 0.0)
-        state["pad_dx"] += dx
-        state["pad_dy"] += dy
+        dx, dy = _extract_delta(e, "pad_pos")
+        if dx != 0.0 or dy != 0.0:
+            node.send_fast_input(target_ip, "mouse_move", dx=dx, dy=dy, sens=pad_cfg["sens"])
 
-        now = time.monotonic()
-        if now - state["pad_last_send"] >= 0.035 and (abs(state["pad_dx"]) >= 1.0 or abs(state["pad_dy"]) >= 1.0):
-            move_x = state["pad_dx"]
-            move_y = state["pad_dy"]
-            state["pad_dx"] = 0.0
-            state["pad_dy"] = 0.0
-            state["pad_last_send"] = now
-            page.run_task(send_remote_cmd, "mouse_move", dx=move_x, dy=move_y)
+    def on_scroll_pan_start(e):
+        pad_cfg["scroll_pos"] = _get_pos(e)
 
-    def on_pad_pan_end(_e):
-        if abs(state["pad_dx"]) >= 1.0 or abs(state["pad_dy"]) >= 1.0:
-            move_x = state["pad_dx"]
-            move_y = state["pad_dy"]
-            state["pad_dx"] = 0.0
-            state["pad_dy"] = 0.0
-            page.run_task(send_remote_cmd, "mouse_move", dx=move_x, dy=move_y)
+    def on_scroll_pan_end(_e):
+        pad_cfg["scroll_pos"] = None
+
+    def on_scroll_pan_update(e: ft.DragUpdateEvent):
+        target_ip = state["selected_ip"]
+        if not target_ip:
+            return
+        _, dy = _extract_delta(e, "scroll_pos")
+        if dy != 0.0:
+            node.send_fast_input(target_ip, "mouse_scroll", dy=dy)
+
+    def on_pad_click(button: str = "left", count: int = 1):
+        target_ip = state["selected_ip"]
+        if not target_ip:
+            page.run_task(show_status, "Сначала выберите ПК во вкладке Лента", ACCENT_CORAL)
+            return
+        node.send_fast_input(target_ip, "mouse_click", button=button, count=count)
 
     touchpad_surface = ft.GestureDetector(
-        drag_interval=20,
+        drag_interval=16,
+        on_pan_start=on_pad_pan_start,
         on_pan_update=on_pad_pan_update,
         on_pan_end=on_pad_pan_end,
-        on_tap=lambda _e: page.run_task(send_remote_cmd, "mouse_click", button="left"),
+        on_tap=lambda _e: on_pad_click("left", 1),
+        on_double_tap=lambda _e: on_pad_click("left", 2),
+        expand=True,
         content=ft.Container(
-            height=240,
+            height=290,
             bgcolor=BG_ELEVATED,
             border=ft.Border.all(1, ACCENT_BLUE),
             border_radius=14,
@@ -917,19 +978,68 @@ async def main(page: ft.Page):
                 spacing=6,
                 controls=[
                     ft.Icon(ft.Icons.TOUCH_APP_ROUNDED, size=38, color=ACCENT_BLUE),
-                    ft.Text("Сенсорная панель курсора ПК", size=13, weight=ft.FontWeight.W_600, color=TEXT_MAIN),
-                    ft.Text("Водите пальцем • Коснитесь для ЛКМ", size=11, color=TEXT_MUTED),
+                    ft.Text("Сенсорная панель курсора", size=13, weight=ft.FontWeight.W_600, color=TEXT_MAIN),
+                    ft.Text("Тап — ЛКМ  •  Двойной тап — Открыть", size=11, color=TEXT_MUTED),
                 ],
             ),
         ),
+    )
+
+    scroll_strip = ft.GestureDetector(
+        drag_interval=20,
+        on_pan_start=on_scroll_pan_start,
+        on_pan_update=on_scroll_pan_update,
+        on_pan_end=on_scroll_pan_end,
+        content=ft.Container(
+            width=46,
+            height=290,
+            bgcolor=BG_ELEVATED,
+            border=ft.Border.all(1, BORDER_SUBTLE),
+            border_radius=14,
+            alignment=ft.Alignment(0, 0),
+            content=ft.Column(
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=8,
+                controls=[
+                    ft.Icon(ft.Icons.KEYBOARD_ARROW_UP_ROUNDED, size=20, color=TEXT_MUTED),
+                    ft.Icon(ft.Icons.SWAP_VERT_ROUNDED, size=20, color=ACCENT_MINT),
+                    ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED, size=20, color=TEXT_MUTED),
+                ],
+            ),
+        ),
+    )
+
+    sens_label = ft.Text("Скорость: 2.2x", size=11, color=TEXT_MUTED)
+
+    def on_sens_change(e):
+        pad_cfg["sens"] = round(float(e.control.value), 1)
+        sens_label.value = f"Скорость: {pad_cfg['sens']}x"
+        page.update()
+
+    sens_slider = ft.Slider(
+        min=1.0,
+        max=4.5,
+        divisions=14,
+        value=2.2,
+        active_color=ACCENT_BLUE,
+        expand=True,
+        on_change=on_sens_change,
     )
 
     touchpad_card = soft_card(
         ft.Column(
             spacing=10,
             controls=[
-                ft.Text("Беспроводной тачпад", size=15, weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
-                touchpad_surface,
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.Text("Беспроводной тачпад", size=15, weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
+                        sens_label,
+                    ],
+                ),
+                pad_target_label,
+                ft.Row(spacing=8, controls=[touchpad_surface, scroll_strip]),
                 ft.Row(
                     spacing=8,
                     controls=[
@@ -938,19 +1048,27 @@ async def main(page: ft.Page):
                             bgcolor=BG_ELEVATED,
                             color=TEXT_MAIN,
                             expand=True,
-                            height=42,
+                            height=44,
                             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                            on_click=lambda _e: page.run_task(send_remote_cmd, "mouse_click", button="left"),
+                            on_click=lambda _e: on_pad_click("left", 1),
                         ),
                         ft.Button(
                             content="ПКМ",
                             bgcolor=BG_ELEVATED,
                             color=TEXT_MAIN,
                             expand=True,
-                            height=42,
+                            height=44,
                             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                            on_click=lambda _e: page.run_task(send_remote_cmd, "mouse_click", button="right"),
+                            on_click=lambda _e: on_pad_click("right", 1),
                         ),
+                    ],
+                ),
+                ft.Row(
+                    spacing=6,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Icon(ft.Icons.SPEED_ROUNDED, size=18, color=TEXT_MUTED),
+                        sens_slider,
                     ],
                 ),
                 ft.Row(
@@ -1074,6 +1192,7 @@ async def main(page: ft.Page):
             elif tab_key == "remote":
                 mobile_tab_container.content = ft.Column(spacing=12, controls=[monitor_card, remote_card])
             elif tab_key == "touchpad":
+                update_pad_target_label()
                 mobile_tab_container.content = touchpad_card
             elif tab_key == "pc_files":
                 mobile_tab_container.content = pc_files_card

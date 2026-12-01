@@ -1002,6 +1002,7 @@ async def main(page: ft.Page):
         if pcount > pad_cfg["max_pointers"]:
             pad_cfg["max_pointers"] = pcount
 
+        # При смене числа пальцев сбрасываем опорную точку, чтобы курсор не прыгал
         if pcount != pad_cfg["prev_pointers"]:
             pad_cfg["prev_pointers"] = pcount
             pad_cfg["last_pt"] = cur_pt

@@ -1,7 +1,8 @@
 """
-World v3.2.1 — Локальное сетевое ядро (LAN Only, RFC1918)
+World v3.2.2 — Локальное сетевое ядро (LAN Only, RFC1918)
 Включает:
 - Автообнаружение устройств по UDP 45454 и передачу файлов/текста по TCP 45455
+- Быстрый UDP-канал (WORLD_INPUT) для плавного тачпада, прокрутки и кликов без задержек
 - Локальный Web Drop сервер (HTTP :45456) для обмена с браузерами без установки ПО
 - Удалённый пульт управления Windows (громкость, медиа, сон/выключение, тачпад, клавиатура)
 - Wake-on-LAN (Magic Packet) и автосбор MAC-адресов в локальной сети
@@ -30,6 +31,8 @@ TRANSFER_PORT = 45455
 WEB_DROP_PORT = 45456
 BUFFER_SIZE = 65536
 PEER_TTL_SEC = 18.0
+
+_MOUSE_REM = {"x": 0.0, "y": 0.0}
 
 
 def is_private_lan_ip(ip_str: str) -> bool:
@@ -216,19 +219,50 @@ def execute_windows_remote_action(action: str, data: dict) -> Tuple[bool, str]:
             return True, f"Команда {action} выполнена"
 
         if action == "mouse_move":
-            dx = int(float(data.get("dx", 0)) * 1.8)
-            dy = int(float(data.get("dy", 0)) * 1.8)
-            user32.mouse_event(0x0001, dx, dy, 0, 0)
+            raw_x = float(data.get("dx", 0.0))
+            raw_y = float(data.get("dy", 0.0))
+            sens = float(data.get("sens", 2.2))
+            speed = (raw_x * raw_x + raw_y * raw_y) ** 0.5
+            accel = 1.0 + min(speed / 18.0, 1.8)
+            fx = raw_x * sens * accel + _MOUSE_REM["x"]
+            fy = raw_y * sens * accel + _MOUSE_REM["y"]
+            ix = int(fx)
+            iy = int(fy)
+            _MOUSE_REM["x"] = fx - ix
+            _MOUSE_REM["y"] = fy - iy
+            if ix != 0 or iy != 0:
+                user32.mouse_event(
+                    ctypes.c_ulong(0x0001),
+                    ctypes.c_long(ix),
+                    ctypes.c_long(iy),
+                    ctypes.c_long(0),
+                    ctypes.c_size_t(0),
+                )
+            return True, ""
+
+        if action == "mouse_scroll":
+            dy = float(data.get("dy", 0.0))
+            wheel = int(dy * 5.0)
+            if wheel != 0:
+                user32.mouse_event(
+                    ctypes.c_ulong(0x0800),
+                    ctypes.c_long(0),
+                    ctypes.c_long(0),
+                    ctypes.c_long(wheel),
+                    ctypes.c_size_t(0),
+                )
             return True, ""
 
         if action == "mouse_click":
             btn = data.get("button", "left")
-            if btn == "right":
-                user32.mouse_event(0x0008, 0, 0, 0, 0)
-                user32.mouse_event(0x0010, 0, 0, 0, 0)
-            else:
-                user32.mouse_event(0x0002, 0, 0, 0, 0)
-                user32.mouse_event(0x0004, 0, 0, 0, 0)
+            count = int(data.get("count", 1))
+            for _ in range(max(1, min(count, 2))):
+                if btn == "right":
+                    user32.mouse_event(ctypes.c_ulong(0x0008), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
+                    user32.mouse_event(ctypes.c_ulong(0x0010), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
+                else:
+                    user32.mouse_event(ctypes.c_ulong(0x0002), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
+                    user32.mouse_event(ctypes.c_ulong(0x0004), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
             return True, ""
 
         if action == "type_text":
@@ -283,7 +317,7 @@ def _recv_line(sock: socket.socket, max_len: int = 16384) -> str:
 
 
 class WorldLanNode:
-    """Сетевой узел World v3.2.1: LAN Discovery, File/Text TCP, Remote Control, Web Drop и LAN Cloud."""
+    """Сетевой узел World v3.2.2: LAN Discovery, Fast UDP Input, File/Text TCP, Remote Control, Web Drop и LAN Cloud."""
 
     def __init__(
         self,
@@ -300,7 +334,12 @@ class WorldLanNode:
 
         self.on_event = on_event
         self.device_name = device_name or platform.node() or f"World-{os_tag}"
-        self.local_ip = get_local_lan_ip()
+        all_ips = get_all_lan_ips()
+        self._local_ips = set(all_ips)
+        self.local_ip = all_ips[0]
+
+        self._udp_input_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._udp_input_sock.setblocking(False)
 
         self._lock = threading.Lock()
         self.discovered_peers: Dict[str, dict] = {}
@@ -326,7 +365,7 @@ class WorldLanNode:
         if self._running:
             return
         self._running = True
-        self.local_ip = get_local_lan_ip()
+        self.refresh_local_ip()
 
         workers = [
             threading.Thread(target=self._udp_listener_loop, daemon=True),
@@ -345,12 +384,28 @@ class WorldLanNode:
         self._running = False
 
     def refresh_local_ip(self) -> str:
-        self.local_ip = get_local_lan_ip()
+        all_ips = get_all_lan_ips()
+        self._local_ips = set(all_ips)
+        self.local_ip = all_ips[0]
         return self.local_ip
 
     def scan_now(self):
         self.refresh_local_ip()
         threading.Thread(target=self._send_beacon, daemon=True).start()
+
+    def send_fast_input(self, target_ip: str, action: str, **kwargs):
+        """Отправляет координаты тачпада, скролла и кликов мгновенным UDP-пакетом."""
+        if not is_private_lan_ip(target_ip):
+            return
+        payload = json.dumps({
+            "magic": "WORLD_INPUT",
+            "action": action,
+            **kwargs,
+        }).encode("utf-8")
+        try:
+            self._udp_input_sock.sendto(payload, (target_ip, DISCOVERY_PORT))
+        except Exception:
+            pass
 
     def set_known_mac(self, ip: str, mac: str):
         if ip and mac:
@@ -412,6 +467,7 @@ class WorldLanNode:
 
     def _send_beacon(self, unicast_ip: Optional[str] = None):
         all_ips = get_all_lan_ips()
+        self._local_ips = set(all_ips)
         if all_ips and is_private_lan_ip(all_ips[0]) and self.local_ip not in all_ips:
             self.local_ip = all_ips[0]
 
@@ -481,10 +537,14 @@ class WorldLanNode:
             try:
                 data, addr = sock.recvfrom(4096)
                 sender_ip = addr[0]
-                if not is_private_lan_ip(sender_ip) or sender_ip in get_all_lan_ips():
+                if not is_private_lan_ip(sender_ip) or sender_ip in self._local_ips:
                     continue
                 msg = json.loads(data.decode("utf-8", errors="ignore"))
-                if msg.get("magic") != "WORLD_DISCOVERY":
+                magic = msg.get("magic")
+                if magic == "WORLD_INPUT":
+                    execute_windows_remote_action(str(msg.get("action") or ""), msg)
+                    continue
+                if magic != "WORLD_DISCOVERY":
                     continue
 
                 mac = self.get_mac_for_ip(sender_ip)

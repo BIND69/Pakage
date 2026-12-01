@@ -1,10 +1,10 @@
 """
-World v3.2.2 — Локальное сетевое ядро (LAN Only, RFC1918)
+World v3.3.0 — Локальное сетевое ядро (LAN Only, RFC1918)
 Включает:
 - Автообнаружение устройств по UDP 45454 и передачу файлов/текста по TCP 45455
-- Быстрый UDP-канал (WORLD_INPUT) для плавного тачпада, прокрутки и кликов без задержек
+- Быстрый UDP-канал (WORLD_INPUT) для мультитач-тачпада, скролла, зума и жестов Windows
 - Локальный Web Drop сервер (HTTP :45456) для обмена с браузерами без установки ПО
-- Удалённый пульт управления Windows (громкость, медиа, сон/выключение, тачпад, клавиатура)
+- Удалённый пульт управления Windows (громкость, медиа, сон/выключение, клавиатура)
 - Wake-on-LAN (Magic Packet) и автосбор MAC-адресов в локальной сети
 - LAN Cloud (фоновая синхронизация общей папки) и удалённый проводник по папке ПК
 """
@@ -33,6 +33,7 @@ BUFFER_SIZE = 65536
 PEER_TTL_SEC = 18.0
 
 _MOUSE_REM = {"x": 0.0, "y": 0.0}
+_EXTENDED_VKS = {0x5B, 0x25, 0x27, 0xA6, 0xA7}
 
 
 def is_private_lan_ip(ip_str: str) -> bool:
@@ -196,8 +197,21 @@ def get_pc_telemetry() -> dict:
     return {"cpu": cpu_pct, "ram": ram_pct}
 
 
+def _press_combo(user32, keys: List[int]):
+    """Нажимает и отпускает комбинацию клавиш Windows (для жестов 3 и 4 пальцами)."""
+    for vk in keys:
+        flags = 0x0001 if vk in _EXTENDED_VKS else 0
+        user32.keybd_event(vk, 0, flags, 0)
+        time.sleep(0.01)
+    time.sleep(0.02)
+    for vk in reversed(keys):
+        flags = (0x0001 if vk in _EXTENDED_VKS else 0) | 0x0002
+        user32.keybd_event(vk, 0, flags, 0)
+        time.sleep(0.01)
+
+
 def execute_windows_remote_action(action: str, data: dict) -> Tuple[bool, str]:
-    """Выполняет команды пульта и тачпада на Windows через ctypes без сторонних пакетов."""
+    """Выполняет команды пульта, тачпада и мультитач-жестов на Windows через ctypes."""
     if os.name != "nt":
         return False, "Доступно только на Windows"
 
@@ -210,6 +224,17 @@ def execute_windows_remote_action(action: str, data: dict) -> Tuple[bool, str]:
         "media_next": 0xB0,
         "media_prev": 0xB1,
     }
+    GESTURE_COMBOS = {
+        "gesture_task_view": [0x5B, 0x09],            # Win + Tab
+        "gesture_desktop": [0x5B, 0x44],              # Win + D
+        "gesture_alt_tab": [0x12, 0x09],              # Alt + Tab
+        "gesture_alt_shift_tab": [0x12, 0x10, 0x09],  # Alt + Shift + Tab
+        "gesture_desk_prev": [0x5B, 0x11, 0x25],      # Win + Ctrl + Left
+        "gesture_desk_next": [0x5B, 0x11, 0x27],      # Win + Ctrl + Right
+        "gesture_notifications": [0x5B, 0x4E],        # Win + N
+        "gesture_back": [0xA6],                       # Browser Back
+        "gesture_forward": [0xA7],                    # Browser Forward
+    }
 
     try:
         if action in VK_MAP:
@@ -217,6 +242,10 @@ def execute_windows_remote_action(action: str, data: dict) -> Tuple[bool, str]:
             user32.keybd_event(vk, 0, 0, 0)
             user32.keybd_event(vk, 0, 2, 0)
             return True, f"Команда {action} выполнена"
+
+        if action in GESTURE_COMBOS:
+            _press_combo(user32, GESTURE_COMBOS[action])
+            return True, ""
 
         if action == "mouse_move":
             raw_x = float(data.get("dx", 0.0))
@@ -253,16 +282,59 @@ def execute_windows_remote_action(action: str, data: dict) -> Tuple[bool, str]:
                 )
             return True, ""
 
+        if action == "mouse_hscroll":
+            dx = float(data.get("dx", 0.0))
+            hwheel = int(-dx * 5.0)
+            if hwheel != 0:
+                user32.mouse_event(
+                    ctypes.c_ulong(0x01000),
+                    ctypes.c_long(0),
+                    ctypes.c_long(0),
+                    ctypes.c_long(hwheel),
+                    ctypes.c_size_t(0),
+                )
+            return True, ""
+
+        if action == "mouse_zoom":
+            delta = int(data.get("delta", 1))
+            wheel = 120 if delta > 0 else -120
+            user32.keybd_event(0x11, 0, 0, 0)
+            try:
+                user32.mouse_event(
+                    ctypes.c_ulong(0x0800),
+                    ctypes.c_long(0),
+                    ctypes.c_long(0),
+                    ctypes.c_long(wheel),
+                    ctypes.c_size_t(0),
+                )
+            finally:
+                user32.keybd_event(0x11, 0, 0x0002, 0)
+            return True, ""
+
+        if action == "mouse_down":
+            btn = data.get("button", "left")
+            flag = 0x0008 if btn == "right" else (0x0020 if btn == "middle" else 0x0002)
+            user32.mouse_event(ctypes.c_ulong(flag), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
+            return True, ""
+
+        if action == "mouse_up":
+            btn = data.get("button", "left")
+            flag = 0x0010 if btn == "right" else (0x0040 if btn == "middle" else 0x0004)
+            user32.mouse_event(ctypes.c_ulong(flag), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
+            return True, ""
+
         if action == "mouse_click":
             btn = data.get("button", "left")
             count = int(data.get("count", 1))
+            if btn == "right":
+                down_f, up_f = 0x0008, 0x0010
+            elif btn == "middle":
+                down_f, up_f = 0x0020, 0x0040
+            else:
+                down_f, up_f = 0x0002, 0x0004
             for _ in range(max(1, min(count, 2))):
-                if btn == "right":
-                    user32.mouse_event(ctypes.c_ulong(0x0008), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
-                    user32.mouse_event(ctypes.c_ulong(0x0010), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
-                else:
-                    user32.mouse_event(ctypes.c_ulong(0x0002), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
-                    user32.mouse_event(ctypes.c_ulong(0x0004), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
+                user32.mouse_event(ctypes.c_ulong(down_f), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
+                user32.mouse_event(ctypes.c_ulong(up_f), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_size_t(0))
             return True, ""
 
         if action == "type_text":
@@ -317,7 +389,7 @@ def _recv_line(sock: socket.socket, max_len: int = 16384) -> str:
 
 
 class WorldLanNode:
-    """Сетевой узел World v3.2.2: LAN Discovery, Fast UDP Input, File/Text TCP, Remote Control, Web Drop и LAN Cloud."""
+    """Сетевой узел World v3.3.0: LAN Discovery, Fast UDP Input, File/Text TCP, Remote Control, Web Drop и LAN Cloud."""
 
     def __init__(
         self,
@@ -394,7 +466,7 @@ class WorldLanNode:
         threading.Thread(target=self._send_beacon, daemon=True).start()
 
     def send_fast_input(self, target_ip: str, action: str, **kwargs):
-        """Отправляет координаты тачпада, скролла и кликов мгновенным UDP-пакетом."""
+        """Отправляет координаты тачпада, прокрутки, зума и жестов мгновенным UDP-пакетом."""
         if not is_private_lan_ip(target_ip):
             return
         payload = json.dumps({
@@ -575,431 +647,4 @@ class WorldLanNode:
 
     def _tcp_server_loop(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            srv.bind(("0.0.0.0", TRANSFER_PORT))
-            srv.listen(16)
-        except Exception as ex:
-            self.emit("log", msg=f"TCP {TRANSFER_PORT} недоступен: {ex}")
-            return
-        srv.settimeout(1.0)
-
-        while self._running:
-            try:
-                conn, addr = srv.accept()
-                threading.Thread(target=self._handle_client, args=(conn, addr[0]), daemon=True).start()
-            except socket.timeout:
-                continue
-            except Exception:
-                continue
-        srv.close()
-
-    def _resolve_target_folder(self, filename: str, is_cloud: bool = False) -> Path:
-        if is_cloud:
-            self.sync_dir.mkdir(parents=True, exist_ok=True)
-            return self.sync_dir
-
-        ext = Path(filename).suffix.lower()
-        if self.os_tag == "ANDROID" and self.auto_media_gallery and ext in {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov"}:
-            gal = Path("/storage/emulated/0/Pictures/World")
-            try:
-                gal.mkdir(parents=True, exist_ok=True)
-                return gal
-            except Exception:
-                pass
-
-        self.download_dir.mkdir(parents=True, exist_ok=True)
-        return self.download_dir
-
-    def _safe_save_path(self, folder: Path, filename: str, overwrite: bool = False) -> Path:
-        clean_name = Path(filename).name or "received_file"
-        target = folder / clean_name
-        if overwrite or not target.exists():
-            return target
-        stem = target.stem
-        suffix = target.suffix
-        counter = 1
-        while True:
-            candidate = folder / f"{stem}_{counter}{suffix}"
-            if not candidate.exists():
-                return candidate
-            counter += 1
-
-    def _handle_client(self, conn: socket.socket, sender_ip: str):
-        try:
-            if not is_private_lan_ip(sender_ip):
-                conn.close()
-                return
-
-            conn.settimeout(15.0)
-            header_line = _recv_line(conn)
-            if not header_line:
-                return
-            meta = json.loads(header_line)
-            if meta.get("proto") != "WORLD_LAN_V1":
-                return
-
-            msg_type = meta.get("type")
-            sender_name = str(meta.get("sender") or sender_ip)
-
-            if msg_type == "TEXT":
-                size = int(meta.get("size", 0))
-                if size < 0 or size > 2 * 1024 * 1024:
-                    return
-                body = _recv_exact(conn, size).decode("utf-8", errors="replace")
-                conn.sendall(b"OK\n")
-                self.emit("text_received", sender=sender_name, ip=sender_ip, text=body)
-                self.emit("log", msg=f"Текст от {sender_name} ({len(body)} симв.)")
-
-            elif msg_type == "FILE":
-                filename = str(meta.get("filename") or "file.bin")
-                size = int(meta.get("size", 0))
-                is_cloud = bool(meta.get("is_cloud", False))
-                if size < 0:
-                    return
-
-                target_folder = self._resolve_target_folder(filename, is_cloud=is_cloud)
-                save_path = self._safe_save_path(target_folder, filename, overwrite=is_cloud)
-
-                hasher = hashlib.sha256()
-                received = 0
-                last_emit = 0.0
-
-                with open(save_path, "wb") as f:
-                    while received < size:
-                        to_read = min(BUFFER_SIZE, size - received)
-                        chunk = conn.recv(to_read)
-                        if not chunk:
-                            raise ConnectionError("Файл передан не полностью")
-                        f.write(chunk)
-                        hasher.update(chunk)
-                        received += len(chunk)
-                        now = time.time()
-                        if not is_cloud and (now - last_emit > 0.12 or received == size):
-                            pct = int((received / size) * 100) if size > 0 else 100
-                            self.emit("progress", direction="recv", filename=save_path.name, pct=pct, ratio=(received / size) if size else 1.0)
-                            last_emit = now
-
-                digest = hasher.hexdigest()[:12]
-                conn.sendall(b"OK\n")
-                if is_cloud:
-                    self._cloud_seen[save_path.name] = save_path.stat().st_mtime
-                    self.emit("log", msg=f"LAN Cloud: синхронизирован {save_path.name}")
-                else:
-                    self.emit("file_received", sender=sender_name, ip=sender_ip, filename=save_path.name, path=str(save_path), size=size, sha=digest)
-                    self.emit("log", msg=f"Получен файл: {save_path.name} ({format_bytes(size)})")
-
-            elif msg_type == "CMD":
-                action = str(meta.get("action") or "")
-                if action == "telemetry":
-                    res = {"ok": True, **get_pc_telemetry()}
-                    conn.sendall((json.dumps(res) + "\n").encode("utf-8"))
-                elif action == "list_files":
-                    self.download_dir.mkdir(parents=True, exist_ok=True)
-                    items = []
-                    for p in sorted(self.download_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-                        if p.is_file() and not p.name.startswith("."):
-                            items.append({"name": p.name, "size": p.stat().st_size})
-                    conn.sendall((json.dumps({"ok": True, "files": items[:40]}) + "\n").encode("utf-8"))
-                elif action == "pull_file":
-                    req_name = Path(str(meta.get("filename") or "")).name
-                    fp = self.download_dir / req_name
-                    if not fp.is_file():
-                        conn.sendall((json.dumps({"ok": False, "error": "Файл не найден"}) + "\n").encode("utf-8"))
-                        return
-                    fsize = fp.stat().st_size
-                    conn.sendall((json.dumps({"ok": True, "filename": fp.name, "size": fsize}) + "\n").encode("utf-8"))
-                    with open(fp, "rb") as f:
-                        while True:
-                            chunk = f.read(BUFFER_SIZE)
-                            if not chunk:
-                                break
-                            conn.sendall(chunk)
-                else:
-                    ok, info = execute_windows_remote_action(action, meta)
-                    conn.sendall((json.dumps({"ok": ok, "msg": info}) + "\n").encode("utf-8"))
-                    if info:
-                        self.emit("log", msg=f"Пульт ({sender_name}): {info}")
-        except Exception as ex:
-            self.emit("log", msg=f"Ошибка входящего соединения от {sender_ip}: {ex}")
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-    def send_text(self, target_ip: str, text: str) -> bool:
-        if not is_private_lan_ip(target_ip):
-            return False
-        raw = text.encode("utf-8")
-        header = json.dumps({
-            "proto": "WORLD_LAN_V1",
-            "type": "TEXT",
-            "sender": self.device_name,
-            "size": len(raw),
-        }).encode("utf-8") + b"\n"
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(8.0)
-            sock.connect((target_ip, TRANSFER_PORT))
-            sock.sendall(header)
-            sock.sendall(raw)
-            ack = _recv_line(sock)
-            sock.close()
-            if ack == "OK":
-                self.emit("log", msg=f"Текст отправлен на {target_ip}")
-                return True
-        except Exception as ex:
-            self.emit("log", msg=f"Сбой отправки текста на {target_ip}: {ex}")
-        return False
-
-    def send_file(self, target_ip: str, file_path: str, is_cloud: bool = False) -> bool:
-        if not is_private_lan_ip(target_ip):
-            return False
-        path = Path(file_path)
-        if not path.is_file():
-            return False
-
-        size = path.stat().st_size
-        header = json.dumps({
-            "proto": "WORLD_LAN_V1",
-            "type": "FILE",
-            "sender": self.device_name,
-            "filename": path.name,
-            "size": size,
-            "is_cloud": is_cloud,
-        }).encode("utf-8") + b"\n"
-
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(20.0)
-            sock.connect((target_ip, TRANSFER_PORT))
-            sock.sendall(header)
-
-            sent = 0
-            last_emit = 0.0
-            with open(path, "rb") as f:
-                while True:
-                    chunk = f.read(BUFFER_SIZE)
-                    if not chunk:
-                        break
-                    sock.sendall(chunk)
-                    sent += len(chunk)
-                    now = time.time()
-                    if not is_cloud and (now - last_emit > 0.12 or sent == size):
-                        pct = int((sent / size) * 100) if size > 0 else 100
-                        self.emit("progress", direction="send", filename=path.name, pct=pct, ratio=(sent / size) if size else 1.0)
-                        last_emit = now
-
-            ack = _recv_line(sock)
-            sock.close()
-            if ack == "OK":
-                if not is_cloud:
-                    self.emit("log", msg=f"Отправлен файл: {path.name} ({format_bytes(size)}) -> {target_ip}")
-                return True
-        except Exception as ex:
-            if not is_cloud:
-                self.emit("log", msg=f"Сбой отправки {path.name}: {ex}")
-        return False
-
-    def send_command(self, target_ip: str, action: str, **kwargs) -> dict:
-        if not is_private_lan_ip(target_ip):
-            return {"ok": False, "error": "Некорректный IP"}
-        payload = {"proto": "WORLD_LAN_V1", "type": "CMD", "sender": self.device_name, "action": action, **kwargs}
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(3.0)
-            sock.connect((target_ip, TRANSFER_PORT))
-            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-            resp = _recv_line(sock)
-            sock.close()
-            return json.loads(resp) if resp else {"ok": False}
-        except Exception as ex:
-            return {"ok": False, "error": str(ex)}
-
-    def pull_remote_file(self, target_ip: str, filename: str) -> Optional[Path]:
-        if not is_private_lan_ip(target_ip):
-            return None
-        payload = {"proto": "WORLD_LAN_V1", "type": "CMD", "sender": self.device_name, "action": "pull_file", "filename": filename}
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(20.0)
-            sock.connect((target_ip, TRANSFER_PORT))
-            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-            resp_line = _recv_line(sock)
-            meta = json.loads(resp_line)
-            if not meta.get("ok"):
-                sock.close()
-                return None
-            size = int(meta.get("size", 0))
-            save_path = self._safe_save_path(self.download_dir, filename)
-            received = 0
-            last_emit = 0.0
-            with open(save_path, "wb") as f:
-                while received < size:
-                    chunk = sock.recv(min(BUFFER_SIZE, size - received))
-                    if not chunk:
-                        raise ConnectionError("Обрыв при скачивании с ПК")
-                    f.write(chunk)
-                    received += len(chunk)
-                    now = time.time()
-                    if now - last_emit > 0.12 or received == size:
-                        pct = int((received / size) * 100) if size > 0 else 100
-                        self.emit("progress", direction="recv", filename=save_path.name, pct=pct, ratio=(received / size) if size else 1.0)
-                        last_emit = now
-            sock.close()
-            self.emit("log", msg=f"Скачан с ПК: {save_path.name} ({format_bytes(size)})")
-            return save_path
-        except Exception as ex:
-            self.emit("log", msg=f"Ошибка скачивания {filename}: {ex}")
-            return None
-
-    def _lan_cloud_loop(self):
-        while self._running:
-            time.sleep(3.0)
-            if not self.lan_cloud_enabled:
-                continue
-            peers = self.get_merged_peers()
-            if not peers:
-                continue
-            self.sync_dir.mkdir(parents=True, exist_ok=True)
-            for fp in self.sync_dir.iterdir():
-                if not fp.is_file() or fp.name.startswith("."):
-                    continue
-                mtime = fp.stat().st_mtime
-                if self._cloud_seen.get(fp.name) == mtime:
-                    continue
-                self._cloud_seen[fp.name] = mtime
-                for pip in peers.keys():
-                    self.send_file(pip, str(fp), is_cloud=True)
-
-    def _web_drop_thread(self):
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        self._web_loop = loop
-        try:
-            loop.run_until_complete(self._run_web_drop_server())
-        except Exception:
-            pass
-
-    async def _run_web_drop_server(self):
-        server = await asyncio.start_server(self._handle_http_client, "0.0.0.0", WEB_DROP_PORT)
-        async with server:
-            while self._running:
-                await asyncio.sleep(0.5)
-
-    async def _handle_http_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        try:
-            peer = writer.get_extra_info("peername")
-            client_ip = peer[0] if peer else ""
-            if not is_private_lan_ip(client_ip) or not self.web_drop_enabled:
-                writer.close()
-                return
-
-            request_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
-            if not request_line:
-                writer.close()
-                return
-            parts = request_line.decode("utf-8", errors="ignore").split()
-            if len(parts) < 2:
-                writer.close()
-                return
-            method, raw_path = parts[0], parts[1]
-
-            headers: Dict[str, str] = {}
-            while True:
-                line = await reader.readline()
-                if not line or line in (b"\r\n", b"\n"):
-                    break
-                if b":" in line:
-                    k, v = line.decode("utf-8", errors="ignore").split(":", 1)
-                    headers[k.strip().lower()] = v.strip()
-
-            if method == "GET" and raw_path.startswith("/dl/"):
-                fname = urllib.parse.unquote(raw_path[4:])
-                fp = self.download_dir / Path(fname).name
-                if fp.is_file():
-                    size = fp.stat().st_size
-                    resp_head = (
-                        f"HTTP/1.1 200 OK\r\n"
-                        f"Content-Type: application/octet-stream\r\n"
-                        f"Content-Disposition: attachment; filename=\"{urllib.parse.quote(fp.name)}\"\r\n"
-                        f"Content-Length: {size}\r\nConnection: close\r\n\r\n"
-                    ).encode("utf-8")
-                    writer.write(resp_head)
-                    await writer.drain()
-                    with open(fp, "rb") as f:
-                        while True:
-                            chunk = f.read(BUFFER_SIZE)
-                            if not chunk:
-                                break
-                            writer.write(chunk)
-                            await writer.drain()
-                else:
-                    writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-                writer.close()
-                return
-
-            if method == "POST" and raw_path == "/upload":
-                content_len = int(headers.get("content-length", "0"))
-                ctype = headers.get("content-type", "")
-                if "boundary=" in ctype and 0 < content_len <= 500 * 1024 * 1024:
-                    boundary = ctype.split("boundary=", 1)[1].strip().encode("utf-8")
-                    body = await reader.readexactly(content_len)
-                    marker = b"--" + boundary
-                    for part in body.split(marker):
-                        if b"filename=\"" in part and b"\r\n\r\n" in part:
-                            p_head, p_data = part.split(b"\r\n\r\n", 1)
-                            if p_data.endswith(b"\r\n"):
-                                p_data = p_data[:-2]
-                            m = re.search(rb'filename="([^"]+)"', p_head)
-                            if m:
-                                up_name = Path(m.group(1).decode("utf-8", errors="replace")).name
-                                if up_name:
-                                    save_p = self._safe_save_path(self.download_dir, up_name)
-                                    save_p.write_bytes(p_data)
-                                    self.emit("file_received", sender=f"WebDrop ({client_ip})", ip=client_ip, filename=save_p.name, path=str(save_p), size=len(p_data), sha="WEBDROP")
-                                    self.emit("log", msg=f"Web Drop: получен {save_p.name} от {client_ip}")
-                writer.write(b"HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\n\r\n")
-                await writer.drain()
-                writer.close()
-                return
-
-            files_html = ""
-            for p in sorted(self.download_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-                if p.is_file() and not p.name.startswith("."):
-                    safe_n = html.escape(p.name)
-                    url_n = urllib.parse.quote(p.name)
-                    files_html += f'<li><a href="/dl/{url_n}">{safe_n}</a> <span>({format_bytes(p.stat().st_size)})</span></li>'
-
-            page_html = f"""<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>World Web Drop — {html.escape(self.device_name)}</title>
-<style>
-body{{background:#11141B;color:#F1F5F9;font-family:system-ui,sans-serif;max-width:560px;margin:24px auto;padding:0 16px}}
-.card{{background:#1A1F2B;border:1px solid #283042;border-radius:16px;padding:18px;margin-bottom:16px}}
-h2{{margin:0 0 8px;color:#7DD3FC}} p{{color:#94A3B8;font-size:14px}}
-input[type=file]{{width:100%;margin:12px 0;color:#F1F5F9}}
-button{{background:#6EE7B7;color:#0F172A;border:none;border-radius:12px;padding:12px 18px;font-weight:700;width:100%;font-size:15px;cursor:pointer}}
-ul{{list-style:none;padding:0;margin:0}} li{{padding:10px 0;border-bottom:1px solid #283042;display:flex;justify-content:space-between}}
-a{{color:#7DD3FC;text-decoration:none;word-break:break-all}} span{{color:#94A3B8;font-size:12px;margin-left:8px;white-space:nowrap}}
-</style></head><body>
-<div class="card"><h2>World Web Drop</h2><p>Устройство: {html.escape(self.device_name)} ({self.local_ip}) • Только LAN</p>
-<form method="post" action="/upload" enctype="multipart/form-data">
-<input type="file" name="file" multiple required><button type="submit">Отправить файлы на {html.escape(self.device_name)}</button>
-</form></div>
-<div class="card"><h2>Доступные файлы</h2><ul>{files_html or '<li><span style="color:#94A3B8">Папка пока пуста</span></li>'}</ul></div>
-</body></html>""".encode("utf-8")
-
-            resp = (
-                f"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                f"Content-Length: {len(page_html)}\r\nConnection: close\r\n\r\n"
-            ).encode("utf-8") + page_html
-            writer.write(resp)
-            await writer.drain()
-            writer.close()
-        except Exception:
-            try:
-                writer.close()
-            except Exception:
-                pass
+        srv.setsockopt(socket.SOL_SOCKET, socket.

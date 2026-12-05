@@ -1,6 +1,7 @@
 """
-World v3.4.0 — Единое кроссплатформенное приложение на Python (Flet 1.x)
+World v3.5.0 — Единое кроссплатформенное приложение на Python (Flet 1.x)
 Дизайн: Material You (Material Design 3) с динамическими палитрами
+Функции: LAN-обмен, Web Drop, LAN Cloud, Пульт ПК, Мультитач-тачпад, Диспетчер задач и мониторинг
 Автор и издатель: Tural
 Один исходный код для Windows (.exe) и Android (.apk).
 """
@@ -26,13 +27,15 @@ from core.lan_engine import (
     format_bytes,
     get_broadcast_address,
     get_pc_telemetry,
+    get_pc_telemetry_detailed,
     is_private_lan_ip,
+    kill_windows_process,
     resolve_download_dir,
     send_wake_on_lan,
 )
 
 AUTHOR_NAME = "Tural"
-APP_VERSION = "3.4.0"
+APP_VERSION = "3.5.0"
 PREFS_MANUAL_KEY = "world_manual_ips_v3"
 PREFS_MACS_KEY = "world_saved_macs_v3"
 PREFS_SEED_KEY = "world_m3_seed_v34"
@@ -254,6 +257,18 @@ M3_PALETTES = {
 }
 
 
+def format_uptime(sec: int) -> str:
+    sec = max(0, int(sec))
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return f"{days}д {hours}ч {mins}м"
+    if hours > 0:
+        return f"{hours}ч {mins}м"
+    return f"{mins}м"
+
+
 def build_qr_matrix(text: str) -> list[list[bool]]:
     size = 21
     grid = [[False] * size for _ in range(size)]
@@ -319,9 +334,9 @@ async def main(page: ft.Page):
     page.scroll = None if is_android else ft.ScrollMode.AUTO
 
     if not is_android:
-        page.window.width = 1240
-        page.window.height = 780
-        page.window.min_width = 920
+        page.window.width = 1260
+        page.window.height = 800
+        page.window.min_width = 940
         page.window.min_height = 640
 
     loop = asyncio.get_running_loop()
@@ -342,11 +357,21 @@ async def main(page: ft.Page):
         "selected_ip": "",
         "feed": [],
         "mobile_tab": "feed",
+        "desktop_view": "home",
         "seed": "ocean",
         "dark": True,
-        "cpu": 0,
-        "ram": 0,
+        "cpu": 0.0,
+        "ram": 0.0,
         "pad_sens": 2.2,
+        "mon_interval": 1.0,
+        "mon_paused": False,
+        "mon_sort": "cpu",
+        "mon_search": "",
+        "mon_cpu_hist": [0.0] * 24,
+        "mon_ram_hist": [0.0] * 24,
+        "mon_data": {},
+        "armed_pid": None,
+        "armed_until": 0.0,
     }
 
     try:
@@ -532,6 +557,43 @@ async def main(page: ft.Page):
 
         cloud_btn.on_click = on_toggle_cloud
 
+        # Переключатель разделов для Windows (Обзор / Диспетчер)
+        desk_home_btn = ft.Container(
+            content=ft.Row(
+                spacing=6,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Icon(ft.Icons.DASHBOARD_ROUNDED, size=16, color=T["on_pri_c"]),
+                    ft.Text("Обзор", size=13, weight=ft.FontWeight.W_600, color=T["on_pri_c"]),
+                ],
+            ),
+            bgcolor=T["pri_c"],
+            border_radius=20,
+            padding=ft.Padding.symmetric(horizontal=14, vertical=8),
+            ink=True,
+        )
+        desk_mon_btn = ft.Container(
+            content=ft.Row(
+                spacing=6,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Icon(ft.Icons.MEMORY_ROUNDED, size=16, color=T["muted"]),
+                    ft.Text("Диспетчер", size=13, weight=ft.FontWeight.W_600, color=T["muted"]),
+                ],
+            ),
+            bgcolor="transparent",
+            border_radius=20,
+            padding=ft.Padding.symmetric(horizontal=14, vertical=8),
+            ink=True,
+        )
+        desktop_switcher = ft.Container(
+            bgcolor=T["surf_high"],
+            border_radius=24,
+            padding=ft.Padding.all(4),
+            visible=not is_android,
+            content=ft.Row(spacing=4, controls=[desk_home_btn, desk_mon_btn]),
+        )
+
         top_bar = ft.Container(
             padding=ft.Padding.symmetric(horizontal=16, vertical=10),
             bgcolor=T["bg"],
@@ -547,6 +609,7 @@ async def main(page: ft.Page):
                             ip_chip,
                         ],
                     ),
+                    desktop_switcher,
                     ft.Row(
                         spacing=6,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -587,16 +650,27 @@ async def main(page: ft.Page):
         peers_count_text = ft.Text("0", size=12, weight=ft.FontWeight.BOLD, color=T["on_pri_c"])
         peers_list_col = ft.Column(spacing=8)
         pad_target_label = ft.Text("ПК не выбран — выберите в разделе Лента", size=12, color=T["err"])
+        mon_target_label = ft.Text(
+            f"Локальный ПК: {node.device_name}" if not is_android else "ПК не выбран — выберите в разделе Лента",
+            size=12,
+            color=T["ter"] if not is_android else T["err"],
+        )
 
-        def update_pad_target_label():
+        def update_target_labels():
             sel = state["selected_ip"]
             info = state["peers"].get(sel)
             if sel and info:
                 pad_target_label.value = f"Подключён ПК: {info.get('name', sel)} ({sel})"
                 pad_target_label.color = T["ter"]
+                if is_android:
+                    mon_target_label.value = f"ПК: {info.get('name', sel)} ({sel})"
+                    mon_target_label.color = T["ter"]
             else:
                 pad_target_label.value = "ПК не выбран — выберите в разделе Лента"
                 pad_target_label.color = T["err"]
+                if is_android:
+                    mon_target_label.value = "ПК не выбран — выберите в разделе Лента"
+                    mon_target_label.color = T["err"]
 
         async def on_wol_click(target_ip: str):
             mac = node.get_mac_for_ip(target_ip)
@@ -617,7 +691,7 @@ async def main(page: ft.Page):
 
             if not peers:
                 state["selected_ip"] = ""
-                update_pad_target_label()
+                update_target_labels()
                 peers_list_col.controls.append(
                     ft.Container(
                         content=ft.Text(
@@ -638,7 +712,7 @@ async def main(page: ft.Page):
             if state["selected_ip"] not in peers:
                 state["selected_ip"] = next(iter(peers.keys()))
 
-            update_pad_target_label()
+            update_target_labels()
 
             for ip, info in peers.items():
                 is_selected = ip == state["selected_ip"]
@@ -1057,18 +1131,32 @@ async def main(page: ft.Page):
             )
         )
 
-        # ── МОНИТОР ПК И ПУЛЬТ УПРАВЛЕНИЯ ────────────────────────────────────
+        # ── КОМПАКТНАЯ КАРТОЧКА СОСТОЯНИЯ ПК + ПУЛЬТ ─────────────────────────
 
-        cpu_label = ft.Text(f"CPU: {state['cpu']}%", size=12, weight=ft.FontWeight.W_600, color=T["text"])
+        cpu_label = ft.Text(f"CPU: {int(state['cpu'])}%", size=12, weight=ft.FontWeight.W_600, color=T["text"])
         cpu_bar = ft.ProgressBar(value=min(1.0, state["cpu"] / 100.0), color=T["ter"], bgcolor=T["surf_hi"], height=10, border_radius=8)
-        ram_label = ft.Text(f"RAM: {state['ram']}%", size=12, weight=ft.FontWeight.W_600, color=T["text"])
+        ram_label = ft.Text(f"RAM: {int(state['ram'])}%", size=12, weight=ft.FontWeight.W_600, color=T["text"])
         ram_bar = ft.ProgressBar(value=min(1.0, state["ram"] / 100.0), color=T["pri"], bgcolor=T["surf_hi"], height=10, border_radius=8)
+
+        open_mon_btn = ft.Container(
+            content=ft.Text("Диспетчер →", size=11, weight=ft.FontWeight.W_600, color=T["on_pri_c"]),
+            bgcolor=T["pri_c"],
+            border_radius=12,
+            padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+            ink=True,
+        )
 
         monitor_card = m3_card(
             ft.Column(
                 spacing=10,
                 controls=[
-                    ft.Text("Состояние ПК", size=16, weight=ft.FontWeight.W_600, color=T["text"]),
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text("Состояние ПК", size=16, weight=ft.FontWeight.W_600, color=T["text"]),
+                            open_mon_btn,
+                        ],
+                    ),
                     cpu_label,
                     cpu_bar,
                     ram_label,
@@ -1140,6 +1228,563 @@ async def main(page: ft.Page):
                 ],
             )
         )
+
+        # ── ДЕТАЛЬНЫЙ МОНИТОР СИСТЕМЫ И ДИСПЕТЧЕР ПРОЦЕССОВ ──────────────────
+
+        mon_cpu_val = ft.Text("0.0%", size=26, weight=ft.FontWeight.BOLD, color=T["ter"])
+        mon_cpu_meta = ft.Text("— ГГц • — ядер", size=11, color=T["muted"])
+        mon_cpu_bar = ft.ProgressBar(value=0.0, color=T["ter"], bgcolor=T["surf_hi"], height=8, border_radius=8)
+        mon_cpu_spark = ft.Row(spacing=3, vertical_alignment=ft.CrossAxisAlignment.END, height=54)
+        mon_cores_wrap = ft.Row(spacing=6, run_spacing=6, wrap=True)
+
+        mon_ram_val = ft.Text("0.0%", size=26, weight=ft.FontWeight.BOLD, color=T["pri"])
+        mon_ram_meta = ft.Text("0.0 / 0.0 ГБ", size=11, color=T["muted"])
+        mon_ram_bar = ft.ProgressBar(value=0.0, color=T["pri"], bgcolor=T["surf_hi"], height=8, border_radius=8)
+        mon_ram_spark = ft.Row(spacing=3, vertical_alignment=ft.CrossAxisAlignment.END, height=54)
+
+        mon_disk_chip = ft.Text("Диск: —", size=11, weight=ft.FontWeight.W_600, color=T["on_sec_c"])
+        mon_net_chip = ft.Text("Сеть: ↓ 0 • ↑ 0", size=11, weight=ft.FontWeight.W_600, color=T["on_sec_c"])
+        mon_proc_chip = ft.Text("Процессы: —", size=11, weight=ft.FontWeight.W_600, color=T["on_sec_c"])
+        mon_up_chip = ft.Text("Работа: —", size=11, weight=ft.FontWeight.W_600, color=T["on_sec_c"])
+
+        def stat_pill(icon_val, text_ctrl: ft.Text):
+            return ft.Container(
+                bgcolor=T["surf_high"],
+                border_radius=14,
+                padding=ft.Padding.symmetric(horizontal=10, vertical=7),
+                content=ft.Row(
+                    spacing=6,
+                    tight=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Icon(icon_val, size=14, color=T["pri"]),
+                        text_ctrl,
+                    ],
+                ),
+            )
+
+        mon_cpu_card = m3_card(
+            ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.END,
+                        controls=[
+                            ft.Column(
+                                spacing=2,
+                                controls=[
+                                    ft.Text("Процессор (CPU)", size=14, weight=ft.FontWeight.W_600, color=T["text"]),
+                                    mon_cpu_meta,
+                                ],
+                            ),
+                            mon_cpu_val,
+                        ],
+                    ),
+                    mon_cpu_bar,
+                    ft.Container(
+                        bgcolor=T["surf_high"],
+                        border_radius=16,
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+                        content=mon_cpu_spark,
+                    ),
+                    mon_cores_wrap,
+                ],
+            ),
+            padding=14,
+        )
+
+        mon_ram_card = m3_card(
+            ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.END,
+                        controls=[
+                            ft.Column(
+                                spacing=2,
+                                controls=[
+                                    ft.Text("Память (RAM)", size=14, weight=ft.FontWeight.W_600, color=T["text"]),
+                                    mon_ram_meta,
+                                ],
+                            ),
+                            mon_ram_val,
+                        ],
+                    ),
+                    mon_ram_bar,
+                    ft.Container(
+                        bgcolor=T["surf_high"],
+                        border_radius=16,
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+                        content=mon_ram_spark,
+                    ),
+                    ft.Row(
+                        spacing=6,
+                        run_spacing=6,
+                        wrap=True,
+                        controls=[
+                            stat_pill(ft.Icons.STORAGE_ROUNDED, mon_disk_chip),
+                            stat_pill(ft.Icons.SWAP_VERT_ROUNDED, mon_net_chip),
+                            stat_pill(ft.Icons.MEMORY_ROUNDED, mon_proc_chip),
+                            stat_pill(ft.Icons.SCHEDULE_ROUNDED, mon_up_chip),
+                        ],
+                    ),
+                ],
+            ),
+            padding=14,
+        )
+
+        # Панель управления частотой и паузой
+        rate_chips: dict = {}
+
+        def update_rate_chips():
+            for sec_val, chip in rate_chips.items():
+                active = abs(state["mon_interval"] - sec_val) < 0.05
+                chip.bgcolor = T["pri_c"] if active else T["surf_high"]
+                chip.content.color = T["on_pri_c"] if active else T["muted"]
+
+        def make_rate_chip(sec_val: float, title: str):
+            def _on_rate(_e):
+                state["mon_interval"] = sec_val
+                update_rate_chips()
+                page.update()
+
+            chip = ft.Container(
+                content=ft.Text(title, size=11, weight=ft.FontWeight.W_600, color=T["muted"]),
+                bgcolor=T["surf_high"],
+                border_radius=14,
+                padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                ink=True,
+                on_click=_on_rate,
+            )
+            rate_chips[sec_val] = chip
+            return chip
+
+        pause_txt = ft.Text(
+            "Пауза" if state["mon_paused"] else "Живой",
+            size=11,
+            weight=ft.FontWeight.W_600,
+            color=T["on_warn_c"] if state["mon_paused"] else T["on_sec_c"],
+        )
+        pause_row = ft.Row(
+            spacing=4,
+            tight=True,
+            controls=[
+                ft.Icon(
+                    ft.Icons.PLAY_ARROW_ROUNDED if state["mon_paused"] else ft.Icons.PAUSE_ROUNDED,
+                    size=16,
+                    color=T["on_warn_c"] if state["mon_paused"] else T["on_sec_c"],
+                ),
+                pause_txt,
+            ],
+        )
+        pause_btn = ft.Container(
+            content=pause_row,
+            bgcolor=T["warn_c"] if state["mon_paused"] else T["sec_c"],
+            border_radius=14,
+            padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+            ink=True,
+        )
+
+        def on_toggle_pause(_e):
+            state["mon_paused"] = not state["mon_paused"]
+            fg = T["on_warn_c"] if state["mon_paused"] else T["on_sec_c"]
+            pause_row.controls[0] = ft.Icon(
+                ft.Icons.PLAY_ARROW_ROUNDED if state["mon_paused"] else ft.Icons.PAUSE_ROUNDED,
+                size=16,
+                color=fg,
+            )
+            pause_txt.value = "Пауза" if state["mon_paused"] else "Живой"
+            pause_txt.color = fg
+            pause_btn.bgcolor = T["warn_c"] if state["mon_paused"] else T["sec_c"]
+            page.update()
+
+        pause_btn.on_click = on_toggle_pause
+
+        mon_header_card = m3_card(
+            ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                wrap=True,
+                controls=[
+                    ft.Column(
+                        spacing=2,
+                        controls=[
+                            ft.Text("Диспетчер и нагрузка", size=16, weight=ft.FontWeight.W_600, color=T["text"]),
+                            mon_target_label,
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            make_rate_chip(0.5, "0.5с"),
+                            make_rate_chip(1.0, "1с"),
+                            make_rate_chip(2.0, "2с"),
+                            pause_btn,
+                        ],
+                    ),
+                ],
+            ),
+            padding=14,
+        )
+        update_rate_chips()
+
+        # Список процессов, поиск и сортировка
+        proc_list_col = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO, height=340 if not is_android else 300)
+        sort_chips: dict = {}
+
+        def update_sort_chips():
+            for key_s, chip in sort_chips.items():
+                active = state["mon_sort"] == key_s
+                chip.bgcolor = T["pri_c"] if active else T["surf_high"]
+                chip.content.color = T["on_pri_c"] if active else T["muted"]
+
+        def make_sort_chip(key_s: str, label_s: str):
+            def _on_sort(_e):
+                state["mon_sort"] = key_s
+                update_sort_chips()
+                page.run_task(poll_monitor_once)
+                page.update()
+
+            chip = ft.Container(
+                content=ft.Text(label_s, size=11, weight=ft.FontWeight.W_600, color=T["muted"]),
+                bgcolor=T["surf_high"],
+                border_radius=14,
+                padding=ft.Padding.symmetric(horizontal=12, vertical=6),
+                ink=True,
+                on_click=_on_sort,
+            )
+            sort_chips[key_s] = chip
+            return chip
+
+        proc_search_field = ft.TextField(
+            hint_text="Поиск процесса или PID...",
+            value=state["mon_search"],
+            text_size=13,
+            color=T["text"],
+            bgcolor=T["surf_high"],
+            border_color="transparent",
+            focused_border_color=T["pri"],
+            border_radius=20,
+            content_padding=ft.Padding.symmetric(horizontal=14, vertical=8),
+            expand=True,
+        )
+
+        def on_proc_search_change(e):
+            state["mon_search"] = (e.control.value or "").strip()
+            page.run_task(poll_monitor_once)
+
+        proc_search_field.on_change = on_proc_search_change
+
+        async def on_kill_proc_click(pid: int, name: str):
+            now = time.monotonic()
+            if state["armed_pid"] != pid or now > state["armed_until"]:
+                state["armed_pid"] = pid
+                state["armed_until"] = now + 4.0
+                render_monitor_data(state["mon_data"])
+                await show_status(f"Нажмите «Стоп?» ещё раз для завершения {name}", "warn", 3.5)
+                return
+
+            state["armed_pid"] = None
+            state["armed_until"] = 0.0
+            if not is_android:
+                ok, info = await asyncio.to_thread(kill_windows_process, pid, True)
+            else:
+                target_ip = state["selected_ip"]
+                if not target_ip:
+                    await show_status("Выберите ПК в разделе Лента", "err")
+                    return
+                res = await asyncio.to_thread(node.send_command, target_ip, "kill_process", pid=pid, force=True)
+                ok = bool(res.get("ok"))
+                info = str(res.get("msg") or res.get("error") or "Нет ответа от ПК")
+
+            await show_status(info, "ok" if ok else "err", 3.0)
+            await poll_monitor_once()
+
+        def render_monitor_data(data: dict):
+            if not data:
+                return
+            state["mon_data"] = data
+            cpu_v = float(data.get("cpu", 0.0))
+            ram_v = float(data.get("ram", 0.0))
+            state["cpu"] = cpu_v
+            state["ram"] = ram_v
+
+            # Обновляем компактные бары на вкладке Обзор/Пульт
+            prefix = " ПК" if is_android else ""
+            cpu_label.value = f"CPU{prefix}: {cpu_v:.0f}%"
+            cpu_bar.value = min(1.0, cpu_v / 100.0)
+            ram_label.value = f"RAM{prefix}: {ram_v:.0f}%"
+            ram_bar.value = min(1.0, ram_v / 100.0)
+
+            # Обновляем детальные значения
+            mon_cpu_val.value = f"{cpu_v:.1f}%"
+            mon_cpu_val.color = T["err"] if cpu_v >= 85 else (T["pri"] if cpu_v >= 60 else T["ter"])
+            mon_cpu_bar.value = min(1.0, cpu_v / 100.0)
+            mon_cpu_bar.color = mon_cpu_val.color
+
+            cores = data.get("cpu_cores") or []
+            freq_mhz = int(data.get("cpu_freq_mhz") or 0)
+            freq_txt = f"{freq_mhz / 1000.0:.2f} ГГц" if freq_mhz > 0 else "—"
+            mon_cpu_meta.value = f"{freq_txt} • {len(cores)} ядер" if cores else freq_txt
+
+            mon_ram_val.value = f"{ram_v:.1f}%"
+            mon_ram_val.color = T["err"] if ram_v >= 88 else T["pri"]
+            mon_ram_bar.value = min(1.0, ram_v / 100.0)
+            mon_ram_bar.color = mon_ram_val.color
+            mon_ram_meta.value = f"{data.get('ram_used_gb', 0.0):.2f} / {data.get('ram_total_gb', 0.0):.1f} ГБ"
+
+            mon_disk_chip.value = f"Диск: {data.get('disk_pct', 0):.0f}% ({data.get('disk_free_gb', 0):.0f} ГБ своб.)"
+            rx_s = format_bytes(int(data.get("net_rx_bps") or 0))
+            tx_s = format_bytes(int(data.get("net_tx_bps") or 0))
+            mon_net_chip.value = f"↓ {rx_s}/с • ↑ {tx_s}/с"
+            mon_proc_chip.value = f"Процессы: {data.get('proc_count', 0)}"
+            mon_up_chip.value = f"Аптайм: {format_uptime(int(data.get('uptime_sec') or 0))}"
+
+            # Графики-гистограммы
+            mon_cpu_spark.controls = [
+                ft.Container(
+                    expand=True,
+                    height=max(4, int((min(100.0, v) / 100.0) * 50)),
+                    bgcolor=T["err"] if v >= 85 else T["ter"],
+                    border_radius=4,
+                )
+                for v in state["mon_cpu_hist"]
+            ]
+            mon_ram_spark.controls = [
+                ft.Container(
+                    expand=True,
+                    height=max(4, int((min(100.0, v) / 100.0) * 50)),
+                    bgcolor=T["err"] if v >= 88 else T["pri"],
+                    border_radius=4,
+                )
+                for v in state["mon_ram_hist"]
+            ]
+
+            # Загрузка по ядрам
+            mon_cores_wrap.controls = [
+                ft.Container(
+                    bgcolor=T["err_c"] if cv >= 85 else (T["warn_c"] if cv >= 60 else T["surf_high"]),
+                    border_radius=10,
+                    padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                    content=ft.Text(
+                        f"Я{idx} {cv:.0f}%",
+                        size=10,
+                        font_family="Consolas",
+                        weight=ft.FontWeight.W_600,
+                        color=T["on_err_c"] if cv >= 85 else (T["on_warn_c"] if cv >= 60 else T["text"]),
+                    ),
+                )
+                for idx, cv in enumerate(cores[:32])
+            ]
+
+            # Таблица процессов
+            now = time.monotonic()
+            if state["armed_pid"] is not None and now > state["armed_until"]:
+                state["armed_pid"] = None
+
+            procs = data.get("processes") or []
+            proc_list_col.controls.clear()
+            if not procs:
+                proc_list_col.controls.append(
+                    ft.Container(
+                        content=ft.Text("Процессы не найдены или ПК не подключён", size=12, color=T["muted"]),
+                        bgcolor=T["surf_high"],
+                        border_radius=16,
+                        padding=ft.Padding.all(14),
+                        alignment=ft.Alignment(0, 0),
+                    )
+                )
+            else:
+                for pr in procs:
+                    pid = int(pr["pid"])
+                    pname = str(pr["name"])
+                    pcpu = float(pr.get("cpu", 0.0))
+                    pram = float(pr.get("ram_mb", 0.0))
+                    is_prot = bool(pr.get("protected", False))
+                    is_armed = (state["armed_pid"] == pid)
+
+                    ram_str = f"{pram / 1024.0:.1f} ГБ" if pram >= 1024.0 else f"{pram:.0f} МБ"
+
+                    if is_prot:
+                        stop_ctrl = ft.Container(
+                            width=36,
+                            height=32,
+                            alignment=ft.Alignment(0, 0),
+                            tooltip="Защищённый системный процесс",
+                            content=ft.Icon(ft.Icons.SHIELD_OUTLINED, size=16, color=T["muted"]),
+                        )
+                    elif is_armed:
+                        stop_ctrl = ft.Container(
+                            bgcolor=T["err"],
+                            border_radius=14,
+                            padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                            ink=True,
+                            on_click=lambda _e, p_id=pid, p_n=pname: page.run_task(on_kill_proc_click, p_id, p_n),
+                            content=ft.Text("Стоп?", size=11, weight=ft.FontWeight.BOLD, color=T["on_err_c"] if not state["dark"] else "#3B0002"),
+                        )
+                    else:
+                        stop_ctrl = ft.Container(
+                            width=34,
+                            height=32,
+                            bgcolor=T["err_c"],
+                            border_radius=12,
+                            alignment=ft.Alignment(0, 0),
+                            tooltip=f"Остановить {pname}",
+                            ink=True,
+                            on_click=lambda _e, p_id=pid, p_n=pname: page.run_task(on_kill_proc_click, p_id, p_n),
+                            content=ft.Icon(ft.Icons.CLOSE_ROUNDED, size=16, color=T["on_err_c"]),
+                        )
+
+                    proc_list_col.controls.append(
+                        ft.Container(
+                            bgcolor=T["surf_high"],
+                            border_radius=16,
+                            padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+                            content=ft.Row(
+                                spacing=8,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    ft.Column(
+                                        spacing=1,
+                                        expand=True,
+                                        controls=[
+                                            ft.Text(
+                                                pname,
+                                                size=13,
+                                                weight=ft.FontWeight.W_600,
+                                                color=T["text"],
+                                                overflow=ft.TextOverflow.ELLIPSIS,
+                                                max_lines=1,
+                                            ),
+                                            ft.Text(f"PID {pid}", size=10, font_family="Consolas", color=T["muted"]),
+                                        ],
+                                    ),
+                                    ft.Container(
+                                        bgcolor=T["err_c"] if pcpu >= 35 else (T["ter_c"] if pcpu >= 5 else T["surf"]),
+                                        border_radius=10,
+                                        padding=ft.Padding.symmetric(horizontal=7, vertical=4),
+                                        width=54,
+                                        alignment=ft.Alignment(0, 0),
+                                        content=ft.Text(
+                                            f"{pcpu:.1f}%",
+                                            size=11,
+                                            font_family="Consolas",
+                                            weight=ft.FontWeight.W_600,
+                                            color=T["on_err_c"] if pcpu >= 35 else (T["on_ter_c"] if pcpu >= 5 else T["text"]),
+                                        ),
+                                    ),
+                                    ft.Container(
+                                        bgcolor=T["surf"],
+                                        border_radius=10,
+                                        padding=ft.Padding.symmetric(horizontal=7, vertical=4),
+                                        width=64,
+                                        alignment=ft.Alignment(0, 0),
+                                        content=ft.Text(
+                                            ram_str,
+                                            size=11,
+                                            font_family="Consolas",
+                                            color=T["muted"],
+                                        ),
+                                    ),
+                                    stop_ctrl,
+                                ],
+                            ),
+                        )
+                    )
+            page.update()
+
+        async def poll_monitor_once():
+            if not is_android:
+                data = await asyncio.to_thread(
+                    get_pc_telemetry_detailed,
+                    state["mon_sort"],
+                    state["mon_search"],
+                    45,
+                )
+            else:
+                target_ip = state["selected_ip"]
+                if not target_ip:
+                    return
+                res = await asyncio.to_thread(
+                    node.send_command,
+                    target_ip,
+                    "sys_monitor",
+                    sort_by=state["mon_sort"],
+                    search=state["mon_search"],
+                    limit=35,
+                )
+                if not res.get("ok"):
+                    return
+                data = res
+
+            state["mon_cpu_hist"] = (state["mon_cpu_hist"] + [float(data.get("cpu", 0.0))])[-24:]
+            state["mon_ram_hist"] = (state["mon_ram_hist"] + [float(data.get("ram", 0.0))])[-24:]
+            render_monitor_data(data)
+
+        proc_card = m3_card(
+            ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        wrap=True,
+                        controls=[
+                            ft.Text("Процессы", size=16, weight=ft.FontWeight.W_600, color=T["text"]),
+                            ft.Row(
+                                spacing=6,
+                                controls=[
+                                    make_sort_chip("cpu", "CPU"),
+                                    make_sort_chip("ram", "RAM"),
+                                    make_sort_chip("name", "Имя"),
+                                ],
+                            ),
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=8,
+                        controls=[
+                            proc_search_field,
+                            ft.IconButton(
+                                icon=ft.Icons.REFRESH_ROUNDED,
+                                icon_color=T["on_sec_c"],
+                                bgcolor=T["sec_c"],
+                                tooltip="Обновить сейчас",
+                                on_click=lambda _e: page.run_task(poll_monitor_once),
+                            ),
+                        ],
+                    ),
+                    proc_list_col,
+                ],
+            ),
+            padding=14,
+        )
+        update_sort_chips()
+
+        if not is_android:
+            monitor_full_view = ft.Column(
+                spacing=14,
+                controls=[
+                    mon_header_card,
+                    ft.ResponsiveRow(
+                        spacing=14,
+                        run_spacing=14,
+                        controls=[
+                            ft.Column(spacing=14, col={"xs": 12, "md": 6}, controls=[mon_cpu_card]),
+                            ft.Column(spacing=14, col={"xs": 12, "md": 6}, controls=[mon_ram_card]),
+                        ],
+                    ),
+                    proc_card,
+                ],
+            )
+        else:
+            monitor_full_view = ft.Column(
+                spacing=12,
+                controls=[mon_header_card, mon_cpu_card, mon_ram_card, proc_card],
+            )
 
         # ── МУЛЬТИТАЧ-ТАЧПАД (MATERIAL YOU) ──────────────────────────────────
 
@@ -1573,7 +2218,7 @@ async def main(page: ft.Page):
             )
         )
 
-        # ── КОМПОНОВКА WINDOWS И ANDROID (M3 BOTTOM NAV BAR) ─────────────────
+        # ── КОМПОНОВКА WINDOWS И ANDROID (M3 NAVIGATION) ─────────────────────
 
         if not is_android:
             desktop_grid = ft.ResponsiveRow(
@@ -1585,6 +2230,29 @@ async def main(page: ft.Page):
                     ft.Column(spacing=16, col={"xs": 12, "md": 3}, controls=[monitor_card, remote_card]),
                 ],
             )
+            desktop_body = ft.Container(content=desktop_grid)
+
+            def switch_desktop_view(view_key: str):
+                state["desktop_view"] = view_key
+                is_home = (view_key == "home")
+
+                desk_home_btn.bgcolor = T["pri_c"] if is_home else "transparent"
+                desk_home_btn.content.controls[0].color = T["on_pri_c"] if is_home else T["muted"]
+                desk_home_btn.content.controls[1].color = T["on_pri_c"] if is_home else T["muted"]
+
+                desk_mon_btn.bgcolor = T["pri_c"] if not is_home else "transparent"
+                desk_mon_btn.content.controls[0].color = T["on_pri_c"] if not is_home else T["muted"]
+                desk_mon_btn.content.controls[1].color = T["on_pri_c"] if not is_home else T["muted"]
+
+                desktop_body.content = desktop_grid if is_home else monitor_full_view
+                if not is_home:
+                    page.run_task(poll_monitor_once)
+                page.update()
+
+            desk_home_btn.on_click = lambda _e: switch_desktop_view("home")
+            desk_mon_btn.on_click = lambda _e: switch_desktop_view("monitor")
+            open_mon_btn.on_click = lambda _e: switch_desktop_view("monitor")
+
             footer = ft.Row(
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 controls=[
@@ -1602,10 +2270,11 @@ async def main(page: ft.Page):
                     top_bar,
                     ft.Container(
                         padding=ft.Padding.symmetric(horizontal=16, vertical=4),
-                        content=ft.Column(spacing=14, controls=[desktop_grid, footer]),
+                        content=ft.Column(spacing=14, controls=[desktop_body, footer]),
                     ),
                 ],
             )
+            switch_desktop_view(state["desktop_view"])
         else:
             body_col = ft.Column(spacing=12, expand=True, scroll=ft.ScrollMode.AUTO)
             body_wrapper = ft.Container(
@@ -1618,6 +2287,7 @@ async def main(page: ft.Page):
                 ("feed", "Лента", ft.Icons.FORUM_ROUNDED),
                 ("remote", "Пульт", ft.Icons.SETTINGS_REMOTE_ROUNDED),
                 ("touchpad", "Тачпад", ft.Icons.TOUCH_APP_ROUNDED),
+                ("monitor", "Монитор", ft.Icons.MEMORY_ROUNDED),
                 ("pc_files", "Файлы", ft.Icons.FOLDER_ROUNDED),
             ]
             nav_items_ui = {}
@@ -1640,25 +2310,31 @@ async def main(page: ft.Page):
                 elif tab_key == "remote":
                     body_col.controls = [monitor_card, remote_card]
                 elif tab_key == "touchpad":
-                    update_pad_target_label()
+                    update_target_labels()
                     body_col.controls = [touchpad_card]
+                elif tab_key == "monitor":
+                    update_target_labels()
+                    body_col.controls = [monitor_full_view]
+                    page.run_task(poll_monitor_once)
                 elif tab_key == "pc_files":
                     body_col.controls = [pc_files_card]
                     page.run_task(refresh_pc_files)
                 page.update()
 
+            open_mon_btn.on_click = lambda _e: switch_mobile_tab("monitor")
+
             nav_row_controls = []
             for key, label, icon_val in nav_specs:
-                icon_ctrl = ft.Icon(icon_val, size=22, color=T["muted"])
+                icon_ctrl = ft.Icon(icon_val, size=20, color=T["muted"])
                 pill_ctrl = ft.Container(
                     content=icon_ctrl,
-                    width=62,
-                    height=32,
-                    border_radius=16,
+                    width=50,
+                    height=30,
+                    border_radius=15,
                     bgcolor="transparent",
                     alignment=ft.Alignment(0, 0),
                 )
-                label_ctrl = ft.Text(label, size=11, weight=ft.FontWeight.W_500, color=T["muted"])
+                label_ctrl = ft.Text(label, size=10, weight=ft.FontWeight.W_500, color=T["muted"])
                 nav_items_ui[key] = {"pill": pill_ctrl, "icon": icon_ctrl, "label": label_ctrl}
                 nav_row_controls.append(
                     ft.Container(
@@ -1668,7 +2344,7 @@ async def main(page: ft.Page):
                         border_radius=16,
                         on_click=lambda _e, k=key: switch_mobile_tab(k),
                         content=ft.Column(
-                            spacing=4,
+                            spacing=3,
                             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                             controls=[pill_ctrl, label_ctrl],
                         ),
@@ -1677,9 +2353,9 @@ async def main(page: ft.Page):
 
             bottom_nav = ft.Container(
                 bgcolor=T["nav"],
-                padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+                padding=ft.Padding.symmetric(horizontal=6, vertical=4),
                 border_radius=ft.BorderRadius.only(top_left=24, top_right=24),
-                content=ft.Row(spacing=4, controls=nav_row_controls),
+                content=ft.Row(spacing=2, controls=nav_row_controls),
             )
 
             root_host.content = ft.Column(
@@ -1719,21 +2395,24 @@ async def main(page: ft.Page):
                 add_feed_item(classify_text(txt), f"От {payload['sender']}", txt, payload_text=txt)
                 await show_status(f"Текст от {payload['sender']} скопирован", "ok")
 
-        def update_telemetry(cpu_v: int, ram_v: int, remote: bool = False):
+        def update_telemetry_basic(cpu_v: float, ram_v: float, remote: bool = False):
             state["cpu"] = cpu_v
             state["ram"] = ram_v
             prefix = " ПК" if remote else ""
-            cpu_label.value = f"CPU{prefix}: {cpu_v}%"
+            cpu_label.value = f"CPU{prefix}: {cpu_v:.0f}%"
             cpu_bar.value = min(1.0, cpu_v / 100.0)
-            ram_label.value = f"RAM{prefix}: {ram_v}%"
+            ram_label.value = f"RAM{prefix}: {ram_v:.0f}%"
             ram_bar.value = min(1.0, ram_v / 100.0)
             page.update()
 
         ui_hooks["handle_event"] = handle_event
-        ui_hooks["update_telemetry"] = update_telemetry
+        ui_hooks["update_telemetry_basic"] = update_telemetry_basic
+        ui_hooks["poll_monitor_once"] = poll_monitor_once
 
         render_peers()
         render_feed()
+        if state["mon_data"]:
+            render_monitor_data(state["mon_data"])
         page.update()
 
         if initial_toast:
@@ -1741,7 +2420,7 @@ async def main(page: ft.Page):
 
     build_ui()
 
-    # ── ФОНОВЫЕ ЦИКЛЫ СОБЫТИЙ И МОНИТОРИНГА ──────────────────────────────────
+    # ── ФОНОВЫЕ ЦИКЛЫ СОБЫТИЙ И ВЫСОКОЧАСТОТНОГО МОНИТОРИНГА ─────────────────
 
     async def process_network_events():
         while True:
@@ -1752,17 +2431,30 @@ async def main(page: ft.Page):
 
     async def telemetry_loop():
         while True:
-            await asyncio.sleep(2.5)
-            updater = ui_hooks.get("update_telemetry")
-            if not updater:
-                continue
-            if not is_android:
-                stats = get_pc_telemetry()
-                updater(stats["cpu"], stats["ram"], remote=False)
-            elif state["mobile_tab"] == "remote" and state["selected_ip"]:
-                res = await asyncio.to_thread(node.send_command, state["selected_ip"], "telemetry")
-                if res.get("ok"):
-                    updater(int(res.get("cpu", 0)), int(res.get("ram", 0)), remote=True)
+            in_monitor = (state["desktop_view"] == "monitor") if not is_android else (state["mobile_tab"] == "monitor")
+            wait_sec = state["mon_interval"] if in_monitor else 2.5
+            await asyncio.sleep(wait_sec)
+
+            if in_monitor:
+                if state["mon_paused"]:
+                    continue
+                poller = ui_hooks.get("poll_monitor_once")
+                if poller:
+                    try:
+                        await poller()
+                    except Exception:
+                        pass
+            else:
+                updater = ui_hooks.get("update_telemetry_basic")
+                if not updater:
+                    continue
+                if not is_android:
+                    stats = await asyncio.to_thread(get_pc_telemetry)
+                    updater(float(stats["cpu"]), float(stats["ram"]), remote=False)
+                elif state["mobile_tab"] == "remote" and state["selected_ip"]:
+                    res = await asyncio.to_thread(node.send_command, state["selected_ip"], "telemetry")
+                    if res.get("ok"):
+                        updater(float(res.get("cpu", 0)), float(res.get("ram", 0)), remote=True)
 
     page.run_task(process_network_events)
     page.run_task(telemetry_loop)

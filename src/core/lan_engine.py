@@ -1,15 +1,16 @@
 """
-World v3.3.0 — Локальное сетевое ядро (LAN Only, RFC1918)
+World v3.5.0 — Локальное сетевое ядро (LAN Only, RFC1918)
 Включает:
 - Автообнаружение устройств по UDP 45454 и передачу файлов/текста по TCP 45455
 - Быстрый UDP-канал (WORLD_INPUT) для мультитач-тачпада, скролла, зума и жестов Windows
+- Детальный мониторинг системы (CPU по ядрам, RAM, диск, сеть, процессы) и остановку процессов
 - Локальный Web Drop сервер (HTTP :45456) для обмена с браузерами без установки ПО
 - Удалённый пульт управления Windows (громкость, медиа, сон/выключение, клавиатура)
-- Wake-on-LAN (Magic Packet) и автосбор MAC-адресов в локальной сети
-- LAN Cloud (фоновая синхронизация общей папки) и удалённый проводник по папке ПК
+- Wake-on-LAN (Magic Packet), LAN Cloud и удалённый проводник по папке ПК
 """
 
 import asyncio
+import csv
 import ctypes
 import hashlib
 import html
@@ -34,6 +35,22 @@ PEER_TTL_SEC = 18.0
 
 _MOUSE_REM = {"x": 0.0, "y": 0.0}
 _EXTENDED_VKS = {0x5B, 0x25, 0x27, 0xA6, 0xA7}
+_NET_STATE = {"ts": 0.0, "rx": 0, "tx": 0}
+_PROTECTED_PROCS = {
+    "system",
+    "system idle process",
+    "registry",
+    "memory compression",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "svchost.exe",
+    "winlogon.exe",
+    "dwm.exe",
+    "world.exe",
+}
 
 
 def is_private_lan_ip(ip_str: str) -> bool:
@@ -94,7 +111,7 @@ def get_broadcast_address(ip_str: str) -> str:
 
 
 def format_bytes(num_bytes: int) -> str:
-    val = float(num_bytes)
+    val = float(max(0, num_bytes))
     for unit in ("Б", "КБ", "МБ", "ГБ"):
         if val < 1024.0:
             return f"{val:.1f} {unit}" if unit != "Б" else f"{int(val)} Б"
@@ -162,13 +179,13 @@ def send_wake_on_lan(mac_address: str, broadcast_ip: str = "255.255.255.255") ->
 
 
 def get_pc_telemetry() -> dict:
-    """Возвращает загрузку CPU и RAM на ПК (через psutil или стандартный Windows API)."""
+    """Возвращает базовую загрузку CPU и RAM на ПК (через psutil или Windows API)."""
     cpu_pct = 0
     ram_pct = 0
     try:
         import psutil  # type: ignore
-        cpu_pct = int(psutil.cpu_percent(interval=None))
-        ram_pct = int(psutil.virtual_memory().percent)
+        cpu_pct = int(round(psutil.cpu_percent(interval=None)))
+        ram_pct = int(round(psutil.virtual_memory().percent))
         return {"cpu": cpu_pct, "ram": ram_pct}
     except Exception:
         pass
@@ -195,6 +212,200 @@ def get_pc_telemetry() -> dict:
         except Exception:
             pass
     return {"cpu": cpu_pct, "ram": ram_pct}
+
+
+def get_pc_telemetry_detailed(sort_by: str = "cpu", search: str = "", limit: int = 40) -> dict:
+    """Возвращает подробную нагрузку системы (CPU по ядрам, RAM, диск, сеть, процессы)."""
+    result = {
+        "cpu": 0.0,
+        "cpu_cores": [],
+        "cpu_freq_mhz": 0,
+        "ram": 0.0,
+        "ram_used_gb": 0.0,
+        "ram_total_gb": 0.0,
+        "disk_pct": 0.0,
+        "disk_free_gb": 0.0,
+        "net_rx_bps": 0,
+        "net_tx_bps": 0,
+        "uptime_sec": 0,
+        "proc_count": 0,
+        "processes": [],
+    }
+    search_low = (search or "").strip().lower()
+    limit = max(5, min(int(limit or 40), 80))
+
+    try:
+        import psutil  # type: ignore
+
+        cores = [round(float(v), 1) for v in psutil.cpu_percent(interval=None, percpu=True)]
+        result["cpu_cores"] = cores
+        result["cpu"] = round(sum(cores) / len(cores), 1) if cores else round(float(psutil.cpu_percent(interval=None)), 1)
+
+        try:
+            freq = psutil.cpu_freq()
+            if freq and freq.current:
+                result["cpu_freq_mhz"] = int(freq.current)
+        except Exception:
+            pass
+
+        vm = psutil.virtual_memory()
+        result["ram"] = round(float(vm.percent), 1)
+        result["ram_used_gb"] = round((vm.total - vm.available) / (1024 ** 3), 2)
+        result["ram_total_gb"] = round(vm.total / (1024 ** 3), 1)
+
+        try:
+            root_path = "C:\\" if os.name == "nt" else "/"
+            du = psutil.disk_usage(root_path)
+            result["disk_pct"] = round(float(du.percent), 1)
+            result["disk_free_gb"] = round(du.free / (1024 ** 3), 1)
+        except Exception:
+            pass
+
+        try:
+            net = psutil.net_io_counters()
+            now = time.monotonic()
+            if net:
+                prev_ts = _NET_STATE["ts"]
+                if prev_ts > 0.0 and now > prev_ts:
+                    dt = now - prev_ts
+                    result["net_rx_bps"] = max(0, int((net.bytes_recv - _NET_STATE["rx"]) / dt))
+                    result["net_tx_bps"] = max(0, int((net.bytes_sent - _NET_STATE["tx"]) / dt))
+                _NET_STATE["ts"] = now
+                _NET_STATE["rx"] = net.bytes_recv
+                _NET_STATE["tx"] = net.bytes_sent
+        except Exception:
+            pass
+
+        try:
+            result["uptime_sec"] = max(0, int(time.time() - psutil.boot_time()))
+        except Exception:
+            pass
+
+        logical_cpus = max(1, psutil.cpu_count(logical=True) or 1)
+        procs: List[dict] = []
+        total_count = 0
+
+        for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info", "status"]):
+            try:
+                info = p.info
+                pid = int(info.get("pid") or 0)
+                if pid <= 0:
+                    continue
+                total_count += 1
+                name = str(info.get("name") or f"PID {pid}")
+                if search_low and search_low not in name.lower() and search_low not in str(pid):
+                    continue
+                raw_cpu = float(info.get("cpu_percent") or 0.0)
+                norm_cpu = round(min(100.0, raw_cpu / logical_cpus), 1)
+                mem = info.get("memory_info")
+                ram_mb = round((mem.rss / (1024 * 1024)), 1) if mem else 0.0
+                protected = (pid <= 4) or (pid == os.getpid()) or (name.lower() in _PROTECTED_PROCS)
+                procs.append({
+                    "pid": pid,
+                    "name": name,
+                    "cpu": norm_cpu,
+                    "ram_mb": ram_mb,
+                    "protected": protected,
+                })
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+            except Exception:
+                continue
+
+        if sort_by == "ram":
+            procs.sort(key=lambda x: (x["ram_mb"], x["cpu"]), reverse=True)
+        elif sort_by == "name":
+            procs.sort(key=lambda x: x["name"].lower())
+        else:
+            procs.sort(key=lambda x: (x["cpu"], x["ram_mb"]), reverse=True)
+
+        result["proc_count"] = total_count
+        result["processes"] = procs[:limit]
+        return result
+    except Exception:
+        pass
+
+    # Резервный режим без psutil (только Windows)
+    basic = get_pc_telemetry()
+    result["cpu"] = float(basic["cpu"])
+    result["ram"] = float(basic["ram"])
+    if os.name == "nt":
+        try:
+            out = subprocess.check_output(
+                ["tasklist", "/FO", "CSV", "/NH"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+            procs = []
+            for row in csv.reader(out.splitlines()):
+                if len(row) < 5:
+                    continue
+                name = row[0]
+                try:
+                    pid = int(row[1])
+                except ValueError:
+                    continue
+                mem_digits = re.sub(r"[^\d]", "", row[4])
+                ram_mb = round(int(mem_digits) / 1024.0, 1) if mem_digits else 0.0
+                if search_low and search_low not in name.lower() and search_low not in str(pid):
+                    continue
+                protected = (pid <= 4) or (pid == os.getpid()) or (name.lower() in _PROTECTED_PROCS)
+                procs.append({"pid": pid, "name": name, "cpu": 0.0, "ram_mb": ram_mb, "protected": protected})
+            procs.sort(key=lambda x: x["ram_mb"], reverse=True)
+            result["proc_count"] = len(procs)
+            result["processes"] = procs[:limit]
+        except Exception:
+            pass
+    return result
+
+
+def kill_windows_process(pid: int, force: bool = True) -> Tuple[bool, str]:
+    """Безопасно останавливает процесс по PID (с защитой системных процессов Windows и World)."""
+    if os.name != "nt":
+        return False, "Доступно только на Windows"
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False, "Некорректный PID"
+
+    if pid <= 4 or pid == os.getpid():
+        return False, "Системный или текущий процесс защищён"
+
+    try:
+        import psutil  # type: ignore
+
+        proc = psutil.Process(pid)
+        pname = proc.name()
+        if pname.lower() in _PROTECTED_PROCS:
+            return False, f"Системный процесс {pname} защищён"
+        if force:
+            proc.kill()
+        else:
+            proc.terminate()
+            try:
+                proc.wait(timeout=0.6)
+            except psutil.TimeoutExpired:
+                proc.kill()
+        return True, f"Остановлен: {pname} (PID {pid})"
+    except ImportError:
+        pass
+    except Exception as ex:
+        err_name = type(ex).__name__
+        if err_name == "NoSuchProcess":
+            return True, f"Процесс PID {pid} уже завершён"
+        if err_name == "AccessDenied":
+            return False, "Нет прав (запустите World.exe от имени администратора)"
+        return False, f"Ошибка остановки: {ex}"
+
+    try:
+        cmd = ["taskkill", "/PID", str(pid)] + (["/F"] if force else [])
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0)
+        if cp.returncode == 0:
+            return True, f"Процесс PID {pid} остановлен"
+        return False, "Не удалось остановить (возможно, нужны права администратора)"
+    except Exception as ex:
+        return False, str(ex)
 
 
 def _press_combo(user32, keys: List[int]):
@@ -388,8 +599,23 @@ def _recv_line(sock: socket.socket, max_len: int = 16384) -> str:
     return buf.decode("utf-8", errors="replace").strip()
 
 
+def _recv_json_fast(sock: socket.socket, max_len: int = 262144) -> str:
+    """Быстрое чтение JSON-ответа команды чанками (для частых опросов списка процессов)."""
+    buf = bytearray()
+    while len(buf) < max_len:
+        chunk = sock.recv(16384)
+        if not chunk:
+            break
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            buf.extend(chunk[:nl])
+            break
+        buf.extend(chunk)
+    return buf.decode("utf-8", errors="replace").strip()
+
+
 class WorldLanNode:
-    """Сетевой узел World v3.3.0: LAN Discovery, Fast UDP Input, File/Text TCP, Remote Control, Web Drop и LAN Cloud."""
+    """Сетевой узел World v3.5.0: LAN Discovery, Fast UDP Input, System Monitor, File/Text TCP, Web Drop и LAN Cloud."""
 
     def __init__(
         self,
@@ -766,6 +992,23 @@ class WorldLanNode:
                 if action == "telemetry":
                     res = {"ok": True, **get_pc_telemetry()}
                     conn.sendall((json.dumps(res) + "\n").encode("utf-8"))
+                elif action == "sys_monitor":
+                    res = {
+                        "ok": True,
+                        **get_pc_telemetry_detailed(
+                            sort_by=str(meta.get("sort_by") or "cpu"),
+                            search=str(meta.get("search") or ""),
+                            limit=int(meta.get("limit") or 40),
+                        ),
+                    }
+                    conn.sendall((json.dumps(res) + "\n").encode("utf-8"))
+                elif action == "kill_process":
+                    ok, info = kill_windows_process(
+                        pid=int(meta.get("pid") or 0),
+                        force=bool(meta.get("force", True)),
+                    )
+                    conn.sendall((json.dumps({"ok": ok, "msg": info}) + "\n").encode("utf-8"))
+                    self.emit("log", msg=f"Диспетчер ({sender_name}): {info}")
                 elif action == "list_files":
                     self.download_dir.mkdir(parents=True, exist_ok=True)
                     items = []
@@ -880,10 +1123,10 @@ class WorldLanNode:
         payload = {"proto": "WORLD_LAN_V1", "type": "CMD", "sender": self.device_name, "action": action, **kwargs}
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(3.0)
+            sock.settimeout(2.5)
             sock.connect((target_ip, TRANSFER_PORT))
             sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-            resp = _recv_line(sock)
+            resp = _recv_json_fast(sock)
             sock.close()
             return json.loads(resp) if resp else {"ok": False}
         except Exception as ex:

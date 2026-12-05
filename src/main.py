@@ -993,13 +993,18 @@ async def main(page: ft.Page):
 
         msg_input.on_submit = on_send_text
 
-        gallery_switch = ft.Switch(
-            label="В Галерею",
-            label_style=ft.TextStyle(color=T["muted"], size=12),
-            value=node.auto_media_gallery,
-            active_color=T["pri"],
+        gallery_toggle = ft.Row(
+            spacing=4,
             visible=is_android,
-            on_change=lambda e: setattr(node, "auto_media_gallery", bool(e.control.value)),
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Text("В Галерею", size=12, color=T["muted"]),
+                ft.Switch(
+                    value=node.auto_media_gallery,
+                    active_color=T["pri"],
+                    on_change=lambda e: setattr(node, "auto_media_gallery", bool(e.control.value)),
+                ),
+            ],
         )
 
         feed_card = m3_card(
@@ -1013,7 +1018,7 @@ async def main(page: ft.Page):
                             ft.Row(
                                 spacing=4,
                                 controls=[
-                                    gallery_switch,
+                                    gallery_toggle,
                                     ft.IconButton(
                                         icon=ft.Icons.DELETE_SWEEP_ROUNDED,
                                         icon_size=20,
